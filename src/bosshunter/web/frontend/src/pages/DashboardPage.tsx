@@ -1726,6 +1726,7 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const [notice, setNotice] = useState('')
   const [blockedCompanies, setBlockedCompanies] = useState<string[]>([])
   const [blockingJobId, setBlockingJobId] = useState<string | null>(null)
+  const [quickConfirmingId, setQuickConfirmingId] = useState<string | null>(null)
   const blockingCompanyRef = useRef(false)
   const [showRecycleBin, setShowRecycleBin] = useState(false)
   const [showScoreDialog, setShowScoreDialog] = useState(false)
@@ -1742,6 +1743,11 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const deliveryTask = deliveryWorkbench.task?.mode === 'deliver'
     ? deliveryWorkbench.task
     : deliveryWorkbench.last_task?.mode === 'deliver' ? deliveryWorkbench.last_task : null
+  const activeTask = deliveryWorkbench.task
+  const statusLocked = Boolean(activeTask && ['running', 'stopping'].includes(String(activeTask.status)))
+  const statusLockReason = statusLocked
+    ? `后台任务「${activeTask?.label || '任务'}」正在运行，停止或等待结束后才能把岗位转为“待确认”`
+    : ''
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1933,6 +1939,21 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
       setNotice('岗位状态已更新。')
     } catch (cause) {
       setNotice(cause instanceof Error ? cause.message : '修改岗位状态失败')
+    }
+  }
+
+  const quickConfirmJob = async (job: Job) => {
+    setQuickConfirmingId(job.id)
+    try {
+      await updateJobStatus(job.id, 'ready')
+      refreshJobs()
+      setNotice(`已将“${job.company} ${job.title}”加入待确认队列。`)
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '转入待确认失败'
+      setNotice(message)
+      window.alert(message)
+    } finally {
+      setQuickConfirmingId(null)
     }
   }
 
@@ -2149,6 +2170,11 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
         <ExportMenu onExport={exportJobs} hasSelection={selectedIds.length > 0} hasFiltered={total > 0} />
       </div>
       {notice && <div className="mb-4 rounded-xl bg-secondary px-4 py-3 text-sm text-primary">{notice}</div>}
+      {statusLocked && (
+        <div className="mb-4 rounded-xl border border-warning-border bg-warning-soft px-4 py-3 text-sm font-bold text-warning">
+          {statusLockReason}
+        </div>
+      )}
       <div className="mb-4">
         <TaskScoringProgress task={deliveryWorkbench.task || deliveryWorkbench.last_task} />
         <p className="mt-2 text-xs text-muted">
@@ -2186,6 +2212,10 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
         onSoftDelete={job => void softDelete([job.id])}
         onMarkManuallySent={job => void markManuallySent(job)}
         onStatusChange={changeJobStatus}
+        onQuickConfirm={job => void quickConfirmJob(job)}
+        quickConfirmingId={quickConfirmingId}
+        statusLocked={statusLocked}
+        statusLockReason={statusLockReason}
         onBlockCompany={job => void blockCompany(job)}
         blockedCompanies={blockedCompanies}
         blockingJobId={blockingJobId}

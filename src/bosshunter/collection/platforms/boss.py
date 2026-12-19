@@ -8,6 +8,7 @@ import random
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
@@ -25,7 +26,7 @@ from bosshunter.collection.platforms.boss_font import (
     parse_font_face_urls,
 )
 from bosshunter.config import CITY_CODES
-from bosshunter.db import add_risk_event
+from bosshunter.db import add_risk_event, get_active_platform_safety_lock
 from bosshunter.platform_safety import PlatformAccessGuard, PlatformSafetyStop
 from bosshunter.throttle import PageThrottle
 
@@ -266,7 +267,17 @@ JS_DETECT_COLLECTION_RISK = """
     );
     if (captcha) return JSON.stringify({risk: 'captcha', evidence: 'captcha_element'});
     if (/captcha|security-check|\\/verify/i.test(url)) return JSON.stringify({risk: 'captcha', evidence: 'captcha_url'});
-    if (/\\/web\\/user\\/(?:login|\\?ka=header-login)/i.test(url)) return JSON.stringify({risk: 'login_required', evidence: 'login_url'});
+    // The login wall must be recognised before any text-based captcha check.
+    // BOSS's login page renders the tab label "验证码登录/注册", so the old
+    // order classified a plain logged-out page as "验证码" and then wrote a
+    // captcha cooldown lock instead of asking the user to log in again.
+    if (/\\/web\\/user(?:\\/|\\?|$)/i.test(url) || /\\/web\\/user\\/(?:login|\\?ka=header-login)/i.test(url)) {
+        return JSON.stringify({risk: 'login_required', evidence: 'login_url'});
+    }
+    const loginWall = /扫码登录|密码登录|验证码登录|账号密码登录|立即登录注册/.test(text);
+    if (loginWall && !hasExpectedContent) {
+        return JSON.stringify({risk: 'login_required', evidence: 'login_page'});
+    }
     // Search filters may legitimately contain 403 or other error words.
     // Only explicit error paths and status parameters indicate a blocked URL.
     const pageUrl = new URL(url);
@@ -281,7 +292,7 @@ JS_DETECT_COLLECTION_RISK = """
     if (/^(?:403(?:\\s+forbidden)?|forbidden|access denied|访问被拒绝|账号异常|账号受限)/i.test(title.trim())) {
         return JSON.stringify({risk: 'blocked', evidence: 'blocked_title'});
     }
-    if (!hasExpectedContent && /验证码|安全验证|完成验证/.test(text)) {
+    if (!hasExpectedContent && /验证码(?!登录)|安全验证|完成验证/.test(text)) {
         return JSON.stringify({risk: 'captcha', evidence: 'captcha_page'});
     }
     if (!hasExpectedContent && /(?:^|\\n)\\s*403(?:\\s+forbidden)?\\s*(?:\\n|$)|访问被拒绝|账号异常|账号受限/i.test(text)) {
@@ -321,6 +332,20 @@ def _bounded_float(value: object, default: float, minimum: float, maximum: float
         return min(max(float(value), minimum), maximum)
     except (TypeError, ValueError):
         return default
+
+
+def _lock_remaining_minutes(lock: dict[str, str] | None) -> int:
+    """Remaining cooldown minutes of an active safety lock (0 when unknown)."""
+    if not lock:
+        return 0
+    try:
+        locked_until = datetime.fromisoformat(str(lock.get("locked_until") or ""))
+    except (TypeError, ValueError):
+        return 0
+    if locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
+    remaining = (locked_until - datetime.now(timezone.utc)).total_seconds() / 60
+    return max(int(round(remaining)), 0)
 
 
 @dataclass
@@ -399,17 +424,45 @@ class BossCollector:
         page_failures = 0
         seen_jobs = 0
         incomplete_combos = 0
+        rotation_break = False
+        processed_this_turn = 0
+        list_stalled = False
+        repeated_page_seen = False
         undecodable_salary: set[str] = set()
         salary_decode_action = _salary_decode_failure_action(self.config)
 
         def limited(reason: str) -> PlatformCollectionResult:
+            if reason == "persistent_risk_lock":
+                # Tell the user what triggered the cooldown and how long is
+                # left, so "结束" does not look like a silent failure.
+                detail = "BOSS 采集暂时暂停：此前检测到风险提示，请稍后重试。"
+                if self.safety_conn is not None:
+                    try:
+                        lock = get_active_platform_safety_lock(self.safety_conn)
+                    except Exception:
+                        lock = None
+                    if lock:
+                        remaining = _lock_remaining_minutes(lock)
+                        labels = {
+                            "captcha": "验证码",
+                            "blocked": "请求被拦截",
+                            "rate_limit": "频率限制",
+                            "login_required": "登录状态失效",
+                            "consecutive_errors": "连续失败",
+                        }
+                        cause = labels.get(str(lock.get("reason") or ""), str(lock.get("reason") or "风险提示"))
+                        detail = (
+                            f"BOSS 采集暂时暂停：上一次因「{cause}」进入安全冷却，"
+                            f"还需等待约 {remaining} 分钟。"
+                            if remaining > 0
+                            else f"BOSS 采集暂时暂停：上一次因「{cause}」进入安全冷却。"
+                        )
+                return PlatformCollectionResult(
+                    self.platform, "completed_with_shortage", reason, detail,
+                )
             return PlatformCollectionResult(
                 self.platform, "completed_with_shortage", reason,
-                (
-                    "BOSS 采集暂时暂停：此前检测到风险提示，请稍后重试。"
-                    if reason == "persistent_risk_lock"
-                    else f"BOSS 采集已达安全上限：{reason}"
-                ),
+                f"BOSS 采集已达安全上限：{reason}",
             )
 
         def risk(kind: str, evidence: str = "") -> PlatformCollectionResult:
@@ -479,6 +532,9 @@ class BossCollector:
             def __init__(self, result: PlatformCollectionResult):
                 self.result = result
 
+        class ListExhausted(Exception):
+            """当前关键词的列表已无法再翻出新岗位（不是平台级故障）。"""
+
         def read_list() -> list | None:
             raw = self.browser.evaluate(worker_target, JS_EXTRACT_LIST)
             try:
@@ -516,10 +572,9 @@ class BossCollector:
                     loaded_ids.update(list_ids(jobs))
                     return new_jobs
             hooks.on_parse_failed("BOSS 滚动后未出现新岗位，无法确认已加载下一批")
-            raise ListStopped(PlatformCollectionResult(
-                self.platform, "completed_with_shortage", "search_page_not_advanced",
-                "BOSS 滚动后未出现新岗位，已停止；未将重复列表计入扫描，可稍后继续采集",
-            ))
+            # 单个关键词翻不动了：只结束这个词，继续跑后面的关键词，
+            # 不能中断整个 BOSS 平台（否则 web3 这类小词会挡死后面的词）。
+            raise ListExhausted()
 
         combos: list[tuple[str, str, str]] = []
         for city in request.cities:
@@ -534,6 +589,13 @@ class BossCollector:
                 self.platform, "completed_with_shortage", "no_valid_city", "没有有效的 BOSS 搜索组合"
             )
 
+        # 词级断点：仅在「当前这一次多平台轮换运行」内跳过已完成的
+        # (city, keyword)。由编排器在每轮把上一轮已完成的组合通过
+        # request.completed_combos 传入；不落库、不跨运行，因此 BOSS 每次
+        # 新任务仍会从头搜索、靠去重找新岗位（保持既有行为不变）。
+        collected_combos: set[tuple[str, str]] = set(request.completed_combos)
+        completed_this_run: list[tuple[str, str]] = []
+
         if guard is not None:
             try:
                 guard.ensure_unlocked()
@@ -541,9 +603,13 @@ class BossCollector:
                 return limited(exc.reason)
 
         try:
-            for city, city_code, keyword in combos:
+            for idx, (city, city_code, keyword) in enumerate(combos):
                 if hooks.stop_event is not None and hooks.stop_event.is_set():
                     return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
+                if (city, keyword) in collected_combos:
+                    hooks.on_event(phase="completed_keyword", keyword=keyword, city=city,
+                                   message=f"BOSS {keyword} 本轮轮换已采集完成，整词跳过")
+                    continue
                 # Only the explicitly resumed run supplies completed pages.
                 # New runs always start at page 1, regardless of older tasks.
                 start_page = hooks.completed_page(city, keyword) + 1
@@ -613,6 +679,12 @@ class BossCollector:
                         return limited(exc.reason)
                     except ListStopped as exc:
                         return exc.result
+                    except ListExhausted:
+                        combo_complete = False
+                        list_stalled = True
+                        hooks.on_event(phase="keyword_exhausted", keyword=keyword, city=city, page=page,
+                                       message=f"BOSS {keyword} 第 {page} 页滚动后无新岗位，视为该词采尽，转下一个关键词")
+                        break
                     if not isinstance(jobs, list):
                         combo_complete = False
                         page_failures += 1
@@ -628,10 +700,11 @@ class BossCollector:
                     fingerprint = frozenset(list_ids(jobs))
                     if fingerprint and fingerprint in page_fingerprints:
                         hooks.on_parse_failed("BOSS 翻页未生效：岗位 ID 与之前页面完全相同")
-                        return PlatformCollectionResult(
-                            self.platform, "completed_with_shortage", "repeated_search_page",
-                            f"BOSS {city} · {keyword} 第 {page} 页与之前页面重复，已停止；未将重复页面计入扫描",
-                        )
+                        combo_complete = False
+                        repeated_page_seen = True
+                        hooks.on_event(phase="keyword_exhausted", keyword=keyword, city=city, page=page,
+                                       message=f"BOSS {keyword} 第 {page} 页与之前页面重复，视为该词采尽，转下一个关键词")
+                        break
                     if fingerprint:
                         page_fingerprints.add(fingerprint)
                     seen_jobs += len(jobs)
@@ -732,15 +805,49 @@ class BossCollector:
                         return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
                 if not combo_complete:
                     incomplete_combos += 1
+                else:
+                    # 整个组合正常跑完（翻到最后或采尽）才记为完成，供本轮
+                    # 轮换后续轮次跳过；不写入 collect_progress 表，避免跨运行跳过。
+                    collected_combos.add((city, keyword))
+                    completed_this_run.append((city, keyword))
+                # 按关键词边界轮换：本轮处理完一个词就检查预算。
+                # 只有「真正进入采集流程的词」计数（跳过的不计），
+                # 达到每轮预算且后面还有未完成的词时，中断本平台、
+                # 让编排器切换到下一平台，下一轮再从断点继续。
+                processed_this_turn += 1
+                if (
+                    request.max_keywords_per_turn
+                    and processed_this_turn >= request.max_keywords_per_turn
+                    and any((c, k) not in collected_combos for c, _cc, k in combos[idx + 1:])
+                ):
+                    rotation_break = True
+                    break
         finally:
             if detail_worker:
                 self.browser.close_tab(detail_worker)
             if worker_target:
                 self.browser.close_tab(worker_target)
+        if rotation_break:
+            return PlatformCollectionResult(
+                self.platform, "rotation_break", "rotation_break",
+                f"BOSS 本轮按关键词边界处理了 {processed_this_turn} 个关键词，"
+                f"已切换到下一平台，剩余未完成关键词将在后续轮次继续",
+                completed_combos=list(completed_this_run),
+            )
         if not seen_jobs:
             return PlatformCollectionResult(
                 self.platform, "completed_with_shortage", "no_jobs_extracted",
                 "BOSS 本轮未读取到岗位，请检查搜索页是否加载完成、登录状态及搜索条件",
+            )
+        if list_stalled:
+            return PlatformCollectionResult(
+                self.platform, "completed_with_shortage", "search_page_not_advanced",
+                "BOSS 部分关键词滚动后无新岗位，已跳过并继续其余关键词；未将重复列表计入扫描",
+            )
+        if repeated_page_seen:
+            return PlatformCollectionResult(
+                self.platform, "completed_with_shortage", "repeated_search_page",
+                "BOSS 部分关键词翻页未生效（页面重复），已跳过并继续其余关键词；未将重复页面计入扫描",
             )
         if incomplete_combos:
             return PlatformCollectionResult(

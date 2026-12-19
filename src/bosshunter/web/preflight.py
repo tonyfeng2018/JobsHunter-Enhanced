@@ -382,6 +382,8 @@ def check_browser_connection(config: dict, collection_options: dict | None = Non
 		selected_platforms = set(collection_options.get("platform_order", [])) if collection_options else {"boss"}
 		if "boss" in selected_platforms:
 			boss_tab = result.get("boss_tab")
+			boss_page = result.get("boss_page") or {}
+			boss_state = str(boss_page.get("status") or "unknown")
 			if boss_tab:
 				url = str(boss_tab.get("url") or "")
 				if any(marker in url.lower() for marker in ("/login", "/user/", "signin")):
@@ -392,6 +394,19 @@ def check_browser_connection(config: dict, collection_options: dict | None = Non
 							"warning",
 							"BOSS 直聘可能尚未登录",
 							"请在已连接的 Google Chrome 中完成登录，再开始任务。",
+							"browser",
+						)
+					)
+				elif boss_state == "login_required":
+					# The tab looks normal but the page is a login wall. Starting a
+					# collection here only produces an immediate empty run.
+					checks.append(
+						_check(
+							"boss_login",
+							"BOSS 直聘登录",
+							"error",
+							"BOSS 直聘登录状态已失效",
+							"请在已连接的 Google Chrome 中重新登录 BOSS 直聘后再开始采集；未登录时采集会立即结束且不产出岗位。",
 							"browser",
 						)
 					)

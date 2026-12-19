@@ -284,6 +284,9 @@ export default function ConfigPage() {
   const bossTheoreticalPages = bossEstimateKeywords.length * bossEstimateCities.length * bossEstimateMaxPages
   const bossDailySearchLimit = Math.max(Number(config.collection?.daily_search_page_limit) || 60, 1)
   const bossTheoreticalExceedsLimit = bossTheoreticalPages > bossDailySearchLimit
+  const rotationEnabled = config.collection?.rotation?.enabled ?? false
+  const rotationBossPerTurn = Math.max(Number(config.collection?.rotation?.keywords_per_turn?.boss) || 3, 1)
+  const rotationLiepinPerTurn = Math.max(Number(config.collection?.rotation?.keywords_per_turn?.liepin) || 1, 1)
   const guidePlatform = (['boss', 'zhilian', '51job', 'liepin'] as PlatformId[])
     .find(platform => config.platforms?.[platform]?.enabled ?? platform === 'boss')
 
@@ -538,6 +541,8 @@ export default function ConfigPage() {
                   <option value="zhilian,boss">智联招聘 → BOSS 直聘</option>
                   <option value="51job">前程无忧</option>
                   <option value="liepin">猎聘</option>
+                  <option value="boss,liepin">BOSS 直聘 → 猎聘</option>
+                  <option value="liepin,boss">猎聘 → BOSS 直聘</option>
                   <option value="boss,zhilian,51job">BOSS → 智联 → 前程无忧</option>
                   <option value="boss,zhilian,51job,liepin">BOSS → 智联 → 前程无忧 → 猎聘</option>
                 </Select>
@@ -545,6 +550,38 @@ export default function ConfigPage() {
               <div className="flex items-center justify-between rounded-xl border border-card-border bg-surface px-3 py-2 text-xs font-bold text-muted">
                 采集后自动评分
                 <Switch checked={config.collection?.auto_score_default ?? false} onChange={value => updateConfig('collection.auto_score_default', value)} />
+              </div>
+            </div>
+            <div className="space-y-3 rounded-xl border border-card-border bg-surface/60 p-3">
+              <div className="flex items-center justify-between text-xs font-bold text-muted">
+                按关键词边界轮换采集
+                <Switch checked={rotationEnabled} onChange={value => updateConfig('collection.rotation.enabled', value)} />
+              </div>
+              <p className="text-xs text-muted">
+                开启后多个平台按关键词轮流采集：每个平台采完下面设定的关键词数量就切到下一个平台，本轮已采完的词不会重复采集。
+                猎聘单个关键词耗时较长，建议保持 1。
+              </p>
+              <div className="grid gap-3 md:grid-cols-2">
+                <Field label="BOSS 每轮关键词数">
+                  <Input
+                    type="number"
+                    value={rotationBossPerTurn}
+                    onChange={e => updateConfig('collection.rotation.keywords_per_turn.boss', Math.max(Number(e.target.value) || 1, 1))}
+                    min={1}
+                    max={20}
+                    disabled={!rotationEnabled}
+                  />
+                </Field>
+                <Field label="猎聘每轮关键词数">
+                  <Input
+                    type="number"
+                    value={rotationLiepinPerTurn}
+                    onChange={e => updateConfig('collection.rotation.keywords_per_turn.liepin', Math.max(Number(e.target.value) || 1, 1))}
+                    min={1}
+                    max={10}
+                    disabled={!rotationEnabled}
+                  />
+                </Field>
               </div>
             </div>
           </div>
@@ -706,7 +743,7 @@ export default function ConfigPage() {
           <div className="space-y-4">
             <div className="grid gap-4 md:grid-cols-2">
               <Field label="BOSS 单日搜索页上限">
-                <Input type="number" value={config.collection?.daily_search_page_limit ?? 60} onChange={e => updateConfig('collection.daily_search_page_limit', Number(e.target.value))} min={1} max={200} />
+                <Input type="number" value={config.collection?.daily_search_page_limit ?? 60} onChange={e => updateConfig('collection.daily_search_page_limit', Number(e.target.value))} min={1} max={5000} />
                 {bossTheoreticalPages > 0 && (
                   <p className={`mt-1 text-xs ${bossTheoreticalExceedsLimit ? 'font-bold text-warning' : 'text-muted'}`}>
                     当前搜索组合理论最多 {bossTheoreticalPages} 页；{bossTheoreticalExceedsLimit ? `超过本上限 ${bossDailySearchLimit} 页，会在设置处和执行时提示。` : '未超过本上限。'}
@@ -714,7 +751,7 @@ export default function ConfigPage() {
                 )}
               </Field>
               <Field label="BOSS 单日详情页尝试上限">
-                <Input type="number" value={config.collection?.daily_detail_page_limit ?? 900} onChange={e => updateConfig('collection.daily_detail_page_limit', Number(e.target.value))} min={1} max={1000} />
+                <Input type="number" value={config.collection?.daily_detail_page_limit ?? 900} onChange={e => updateConfig('collection.daily_detail_page_limit', Number(e.target.value))} min={1} max={20000} />
                 <p className="mt-1 text-xs text-muted">只计算打开岗位详情的尝试；列表中跳过的重复、过滤岗位不占用详情额度。详情访问也计入下方总上限。</p>
               </Field>
               <Field label="BOSS 连续页面失败停止阈值">
@@ -745,8 +782,8 @@ export default function ConfigPage() {
             </div>
             <p className="text-xs text-muted">完成 BOSS 采集后，每次会在设定区间内随机等待一次再投递；默认为 5–15 分钟，单独采集不受影响。</p>
             <Field label="BOSS 单日页面访问总上限">
-              <Input type="number" value={config.safety?.daily_platform_page_limit ?? 1100} onChange={e => updateConfig('safety.daily_platform_page_limit', Number(e.target.value))} min={1} max={2000} />
-              <p className="mt-1 text-xs text-muted">合计 BOSS 搜索页、详情页、自动投递和监测打开的页面；默认 1100 次，可容纳 60 次搜索与 900 次详情，另余 140 次供其他操作使用。其他平台不占用。</p>
+              <Input type="number" value={config.safety?.daily_platform_page_limit ?? 1100} onChange={e => updateConfig('safety.daily_platform_page_limit', Number(e.target.value))} min={1} max={50000} />
+              <p className="mt-1 text-xs text-muted">合计 BOSS 搜索页、详情页、自动投递和监测打开的页面；默认 1100 次。这是所有页面访问的总闸门，需不小于「搜索页上限 + 详情页上限 + 投递/监测余量」，否则会先触发本上限。其他平台不占用。</p>
             </Field>
             <div className="grid gap-4 md:grid-cols-2">
               <Field label="每日发送上限">

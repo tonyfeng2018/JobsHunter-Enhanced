@@ -851,3 +851,105 @@ console.log(eval(script));
         info = self._run_detail_script(name_text="冯先生", card_text="冯先生\nHR")
         self.assertEqual(info["hr_active"], "")
         self.assertEqual(info["hr_name"], "冯先生")
+
+
+class BossKeywordRotationTests(TestCase):
+    """按关键词边界轮换：达到预算即中断，并回报已完成的词供下一轮跳过。"""
+
+    def _browser(self, visited: list[tuple[str, str]]):
+        from urllib.parse import unquote
+
+        def new_tab(url, **_kw):
+            visited.append(("tab", unquote(url)))
+            return "tab-1"
+
+        def navigate(target, url):
+            visited.append(("nav", unquote(url)))
+            return True
+
+        def evaluate(_target, script):
+            if script == JS_EXTRACT_LIST:
+                index = len([1 for _kind, url in visited if "web/geek/job" in url])
+                return json.dumps([{
+                    "title": f"运营岗位{index}",
+                    "salary": "20-30K",
+                    "company": "示例公司",
+                    "experience": "3-5年",
+                    "education": "本科",
+                    "url": f"/job_detail/rot{index}.html",
+                }])
+            if script == JS_EXTRACT_DETAIL:
+                return json.dumps({
+                    "title": "运营岗位", "salary": "20-30K", "company": "示例公司",
+                    "experience": "3-5年", "education": "本科", "jd": "负责内容运营。",
+                    "recruitment_type": "experienced", "hr_name": "HR", "hr_title": "招聘",
+                })
+            return "{}"
+
+        return BossBrowser(
+            new_tab=new_tab, close_tab=lambda _t: True, evaluate=evaluate,
+            navigate=navigate, scroll=lambda *_a, **_kw: True,
+            wait_for_load=lambda *_a, **_kw: True,
+        )
+
+    def _collector(self, visited):
+        throttle = MagicMock()
+        throttle.wait.return_value = False
+        return BossCollector(
+            browser=self._browser(visited), throttle_factory=lambda **_kw: throttle,
+            randint=lambda _a, _b: 1, sleep=lambda _s: None,
+        )
+
+    @staticmethod
+    def _hooks():
+        collected = []
+        return CollectorHooks(
+            stop_event=None,
+            on_list_candidate=lambda _c: True,
+            on_candidate=lambda c: collected.append(c) or True,
+            on_parse_failed=lambda _r: None,
+            on_event=lambda **_kw: None,
+        ), collected
+
+    @staticmethod
+    def _keywords_visited(visited):
+        from urllib.parse import parse_qs, urlparse
+        keywords = []
+        for _kind, url in visited:
+            parsed = urlparse(url)
+            if "web/geek/job" not in url:
+                continue
+            query = parse_qs(parsed.query).get("query") or []
+            if query and query[0] not in keywords:
+                keywords.append(query[0])
+        return keywords
+
+    def test_budget_reached_returns_rotation_break_with_completed_keyword(self):
+        visited = []
+        hooks, _collected = self._hooks()
+        result = self._collector(visited).collect(
+            PlatformCollectionRequest(
+                "boss", ["AI", "运营"], ["北京"], {"北京": "101010100"},
+                max_pages=1, max_keywords_per_turn=1,
+            ),
+            hooks,
+        )
+        self.assertEqual(result.status, "rotation_break")
+        self.assertEqual(result.completed_combos, [("北京", "AI")])
+        # 预算为 1 时只应访问第一个关键词的搜索页。
+        self.assertEqual(self._keywords_visited(visited), ["AI"])
+
+    def test_completed_combos_are_skipped_in_the_next_turn(self):
+        visited = []
+        hooks, collected = self._hooks()
+        result = self._collector(visited).collect(
+            PlatformCollectionRequest(
+                "boss", ["AI", "运营"], ["北京"], {"北京": "101010100"},
+                max_pages=1, max_keywords_per_turn=1,
+                completed_combos=(("北京", "AI"),),
+            ),
+            hooks,
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(self._keywords_visited(visited), ["运营"])
+        self.assertEqual(len(collected), 1)

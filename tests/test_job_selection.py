@@ -18,6 +18,7 @@ from bosshunter.db import (
 )
 from bosshunter.executor.sender import CHAT_BUTTON_SCRIPT_FOR_TESTS
 from bosshunter.executor.sender import _chat_target_matches_job
+from bosshunter.executor.sender import _confirm_contacted_switch
 from bosshunter.executor.sender import _confirm_preset_greeting
 from bosshunter.executor.sender import _handle_greet_popup
 from bosshunter.executor.sender import _message_delivery_state
@@ -168,6 +169,64 @@ class JobSelectionTests(unittest.TestCase):
         self.assertEqual(result["action"], "startchat_redirected")
         redirect.assert_called_once_with("target-1", click_result)
         foreground_submit.assert_not_called()
+
+    def test_contacted_switch_dialog_confirms_new_position(self):
+        with patch(
+            "bosshunter.executor.sender._detect_greet_popup",
+            return_value={"success": True, "popup": True, "kind": "contacted_switch_dialog"},
+        ), patch(
+            "bosshunter.executor.sender._confirm_contacted_switch",
+            return_value={"success": True, "action": "contacted_switch_confirmed"},
+        ) as confirm, patch("bosshunter.executor.sender.time.sleep"):
+            result = _handle_greet_popup("target-1", "您好，我对这个岗位很感兴趣。")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["action"], "contacted_switch_confirmed")
+        confirm.assert_called_once_with("target-1")
+
+    def test_contacted_switch_dialog_failure_stops_sending(self):
+        with patch(
+            "bosshunter.executor.sender._detect_greet_popup",
+            return_value={"success": True, "popup": True, "kind": "contacted_switch_dialog"},
+        ), patch(
+            "bosshunter.executor.sender._confirm_contacted_switch",
+            return_value={
+                "success": False,
+                "error": "contacted_switch_button_missing",
+                "history_detail": "检测到已沟通过职位弹窗，但无法确认切换到新职位",
+                "skip_backoff": True,
+            },
+        ):
+            result = _handle_greet_popup("target-1", "您好，我对这个岗位很感兴趣。")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"], "contacted_switch_button_missing")
+
+    def test_confirm_contacted_switch_clicks_new_position_button(self):
+        with patch(
+            "bosshunter.executor.sender.evaluate",
+            return_value='{"success": true, "x": 120, "y": 240}',
+        ) as evaluate, patch(
+            "bosshunter.executor.sender.click_at", return_value=True
+        ) as click_at:
+            result = _confirm_contacted_switch("target-1")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["action"], "contacted_switch_confirmed")
+        expression = evaluate.call_args.args[1]
+        self.assertIn("沟通新职位", expression)
+        click_at.assert_called_once_with("target-1", "120,240")
+
+    def test_confirm_contacted_switch_reports_missing_dialog(self):
+        with patch(
+            "bosshunter.executor.sender.evaluate",
+            return_value='{"success": false, "error": "contacted_switch_dialog_missing"}',
+        ), patch("bosshunter.executor.sender.click_at") as click_at:
+            result = _confirm_contacted_switch("target-1")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"], "contacted_switch_dialog_missing")
+        click_at.assert_not_called()
 
     def test_send_greeting_reports_unavailable_job_page_before_clicking_chat(self):
         job = {
@@ -472,6 +531,43 @@ class JobSelectionTests(unittest.TestCase):
         self.assertIn(".friend-content.selected", script)
         self.assertNotIn("document.body.innerText", script)
         self.assertNotIn("performance.getEntriesByType", script)
+
+    def test_chat_match_accepts_headhunter_position_by_salary_and_city(self):
+        job = {
+            "id": "headhunter-job",
+            "company": "北京某小型区块链与信息安全公司",
+            "title": "商业分析 20-25K·15薪",
+            "salary": "20-25K·15薪",
+            "city": "上海",
+        }
+        with patch(
+            "bosshunter.executor.sender.evaluate",
+            return_value='{"success": true, "matches": true}',
+        ) as evaluate_mock:
+            self.assertTrue(_chat_target_matches_job("user-chat", job))
+
+        script = evaluate_mock.call_args.args[1]
+        self.assertIn("expectedBaseTitle", script)
+        self.assertIn("expectedSalary", script)
+        self.assertIn("expectedCity", script)
+        self.assertIn(".position-name", script)
+
+    def test_chat_match_strips_salary_from_title_for_base_title(self):
+        job = {
+            "id": "headhunter-job",
+            "company": "Example",
+            "title": "商业分析 20-25K·15薪",
+            "salary": "20-25K·15薪",
+            "city": "上海",
+        }
+        with patch(
+            "bosshunter.executor.sender.evaluate",
+            return_value='{"success": true, "matches": true}',
+        ) as evaluate_mock:
+            _chat_target_matches_job("user-chat", job)
+
+        script = evaluate_mock.call_args.args[1]
+        self.assertIn('normalize("商业分析")', script)
 
     def test_wait_for_chat_page_adopts_preexisting_chat_when_active_job_matches(self):
         job = {

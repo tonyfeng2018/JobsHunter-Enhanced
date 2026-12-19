@@ -1860,11 +1860,16 @@ def api_workbench_deliver():
 				if not platform_supports(str(row["source_platform"] or "boss"), "deliver")
 			]
 			if unsupported:
-				return _json_response({
-					"error": "所选岗位的平台暂不支持投递动作",
-					"unsupported_platform": "unknown",
-					"invalid_ids": unsupported,
-				}, 403)
+				if len(unsupported) >= len(job_ids):
+					return _json_response({
+						"error": "所选岗位的平台暂不支持投递动作",
+						"unsupported_platform": "unknown",
+						"invalid_ids": unsupported,
+					}, 403)
+				# 混选时自动跳过不支持投递的平台（智联/51job/猎聘），仅投递 BOSS 岗位
+				unsupported_set = set(unsupported)
+				job_ids = [job_id for job_id in job_ids if job_id not in unsupported_set]
+				platform_rows = [row for row in platform_rows if str(row["id"]) not in unsupported_set]
 			pending_review_ids = [
 				str(row["id"])
 				for row in platform_rows
@@ -2586,6 +2591,8 @@ def api_config_post():
 
 		return _json_response({"success": True, "message": "配置已保存"})
 	except Exception as e:
+		import traceback
+		traceback.print_exc()
 		return _json_response({"error": str(e)}, 500)
 
 

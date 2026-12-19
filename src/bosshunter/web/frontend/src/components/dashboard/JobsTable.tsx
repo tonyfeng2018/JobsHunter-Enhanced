@@ -20,6 +20,10 @@ interface JobsTableProps {
   onSoftDelete?: (job: Job) => void
   onMarkManuallySent?: (job: Job) => void
   onStatusChange?: (job: Job, status: string) => void
+  onQuickConfirm?: (job: Job) => void
+  quickConfirmingId?: string | null
+  statusLocked?: boolean
+  statusLockReason?: string
   onBlockCompany?: (job: Job) => void
   blockedCompanies?: string[]
   blockingJobId?: string | null
@@ -70,7 +74,7 @@ function statusVariant(status: string) {
   return variants.has(status) ? status : 'default'
 }
 
-export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedIds, onToggleSelected, onSoftDelete, onMarkManuallySent, onStatusChange, onBlockCompany, blockedCompanies = [], blockingJobId = null, loading = false, sortBy, sortOrder, onSortChange }: JobsTableProps) {
+export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedIds, onToggleSelected, onSoftDelete, onMarkManuallySent, onStatusChange, onQuickConfirm, quickConfirmingId = null, statusLocked = false, statusLockReason = '', onBlockCompany, blockedCompanies = [], blockingJobId = null, loading = false, sortBy, sortOrder, onSortChange }: JobsTableProps) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [pageInput, setPageInput] = useState(String(page + 1))
   const totalPages = Math.ceil(total / pageSize)
@@ -132,6 +136,7 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
             <thead>
               <tr className="border-b border-card-border bg-secondary text-xs text-muted">
                 <th className="w-10 px-3 py-3 text-center font-bold">选</th>
+                <th className="w-10 px-3 py-3 text-center font-bold" title="勾选后直接转为“待确认”，进入投递队列">投</th>
                 <th className="px-4 py-3 text-left font-bold">公司</th>
                 <th className="px-4 py-3 text-left font-bold">职位</th>
                 <th className="px-4 py-3 text-left font-bold">城市</th>
@@ -150,6 +155,7 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
                 const isExternalPlatform = job.source_platform === 'zhilian' || job.source_platform === '51job' || job.source_platform === 'liepin'
                 const jobUrl = safeJobUrl(job)
                 const alreadySent = ['sent', 'replied', 'resume_sent', 'needs_resume', 'follow_up_sent'].includes(job.status)
+                const quickConfirmed = ['ready', 'approved', 'sent', 'replied', 'resume_sent', 'needs_resume', 'follow_up_sent'].includes(job.status)
                 const company = (job.company || '').trim()
                 const blockedRule = blockedCompanies.find(rule => rule.trim() && company.toLowerCase().includes(rule.trim().toLowerCase()))
                 return (
@@ -164,6 +170,27 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
                           checked={selectedIds.includes(job.id)}
                           onChange={() => onToggleSelected(job.id)}
                           aria-label={`选择 ${job.company} ${job.title}`}
+                          className="h-4 w-4 accent-primary"
+                        />
+                      </td>
+                      <td className="px-3 py-3 text-center" onClick={event => event.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={quickConfirmed}
+                          disabled={!onQuickConfirm || alreadySent || statusLocked || quickConfirmingId === job.id}
+                          title={
+                            statusLocked
+                              ? (statusLockReason || '后台任务运行中，暂不能修改岗位状态')
+                              : quickConfirmingId === job.id
+                                ? '正在转为待确认…'
+                                : alreadySent
+                                  ? '该岗位已进入发送流程，无需勾选'
+                                  : quickConfirmed
+                                    ? '已是待确认/已确认状态，如需改回请用“修改状态”下拉'
+                                    : '勾选后直接转为“待确认”，进入投递队列'
+                          }
+                          aria-label={`将 ${job.company} ${job.title} 转为待确认`}
+                          onChange={event => { if (event.target.checked) onQuickConfirm?.(job) }}
                           className="h-4 w-4 accent-primary"
                         />
                       </td>
@@ -268,7 +295,7 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
                     </tr>
                     {isExpanded && (
                       <tr className="border-b border-card-border bg-surface">
-                        <td colSpan={hasActions ? 11 : 10} className="px-6 py-4">
+                        <td colSpan={hasActions ? 12 : 11} className="px-6 py-4">
                           <div className="max-w-2xl w-[calc(100vw-9rem)] md:w-[calc(100vw-22rem)]">
                             <InterviewPreparation key={job.id} job={job} />
                           </div>
@@ -294,7 +321,7 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
               })}
               {!jobs.length && (
                 <tr>
-                  <td colSpan={hasActions ? 11 : 10} className="px-4 py-10 text-center text-sm text-muted">
+                  <td colSpan={hasActions ? 12 : 11} className="px-4 py-10 text-center text-sm text-muted">
                     {loading ? '正在读取岗位…' : '没有符合当前条件的岗位'}
                   </td>
                 </tr>

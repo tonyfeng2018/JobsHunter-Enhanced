@@ -18,6 +18,44 @@ from bosshunter.scraper.jobs import scrape_jobs
 from bosshunter.web.server import _execute_collect, _wait_for_collection_delivery_cooldown
 from bosshunter.web.tasks import WorkbenchTask
 
+class BossBrowserStub:
+    """最小可用的浏览器替身：任何页面都正常返回，无风险信号。"""
+
+    def new_tab(self, url, **_kw):
+        return "tab-1"
+
+    def close_tab(self, _target):
+        return True
+
+    def evaluate(self, _target, script):
+        if "risk" in script:
+            return json.dumps({"risk": None})
+        return "[]"
+
+    def navigate(self, _target, _url):
+        return True
+
+    def scroll(self, *_args, **_kw):
+        return True
+
+    def wait_for_load(self, *_args, **_kw):
+        return True
+
+
+class ThrottleStub:
+    def wait(self, *_args, **_kw):
+        return False
+
+
+class CollectorHooksStub:
+    def __init__(self):
+        self.stop_event = None
+        self.on_list_candidate = lambda _c: True
+        self.on_candidate = lambda _c: True
+        self.on_parse_failed = lambda _r: None
+        self.on_event = lambda **_kw: None
+
+
 class CollectionSafetyTests(unittest.TestCase):
     def test_default_limits_are_daily_only(self):
         collection = DEFAULTS["collection"]
@@ -142,6 +180,30 @@ platforms:
             lock = get_active_platform_safety_lock(reopened)
             self.assertEqual(lock["reason"], "captcha")
             reopened.close()
+
+    def test_persistent_risk_lock_message_explains_cause_and_wait(self):
+        """被冷却锁挡住时，要说明原因和剩余时间，而不是含糊的「请稍后重试」。"""
+        from bosshunter.collection.models import PlatformCollectionRequest
+        from bosshunter.collection.platforms.boss import BossCollector
+
+        db = get_db(Path(":memory:"))
+        set_platform_safety_lock(db, "captcha", minutes=10)
+
+        browser = BossBrowserStub()
+        result = BossCollector(
+            browser=browser,
+            throttle_factory=lambda **_kw: ThrottleStub(),
+            safety_conn=db,
+        ).collect(
+            PlatformCollectionRequest("boss", ["AI"], ["北京"], {"北京": "101010100"}, max_pages=1),
+            CollectorHooksStub(),
+        )
+        db.close()
+
+        self.assertEqual(result.status, "completed_with_shortage")
+        self.assertEqual(result.reason_code, "persistent_risk_lock")
+        self.assertIn("验证码", result.message)
+        self.assertIn("分钟", result.message)
 
     def test_collection_risk_stops_and_records_safe_reason(self):
         db = get_db(Path(":memory:"))

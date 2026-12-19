@@ -79,6 +79,7 @@ DEFAULTS: dict[str, Any] = {
         "salary_max": 0,
         "salary_ceil_ratio": 1.5,
         "filter_unparsed_salary": True,
+        "filter_anonymous_company": True,
         "allow_internship": False,
         "deal_breakers": [],
         "jd_deal_breakers": [],
@@ -101,6 +102,12 @@ DEFAULTS: dict[str, Any] = {
         "risk_pause_min_minutes": 5,
         "risk_pause_max_minutes": 10,
         "collection_delay_multiplier": 1.5,
+        "liepin_detail_delay_min_seconds": 45,
+        "liepin_detail_delay_max_seconds": 75,
+        "liepin_page_delay_min_seconds": 60,
+        "liepin_page_delay_max_seconds": 90,
+        "liepin_keyword_delay_min_seconds": 120,
+        "liepin_keyword_delay_max_seconds": 240,
         "delivery_cooldown_min_minutes": 5,
         "delivery_cooldown_max_minutes": 15,
     },
@@ -337,13 +344,23 @@ def _write_yaml_atomic(path: Path, data: dict[str, Any]) -> None:
             temporary.flush()
             os.fsync(temporary.fileno())
         os.chmod(temporary_path, 0o600)
-        os.replace(temporary_path, path)
+        try:
+            os.replace(temporary_path, path)
+        except OSError:
+            # Some sandboxed environments (e.g. brokered file policies) refuse
+            # rename/delete operations on dotfiles in the home directory.
+            # Fall back to writing the same content directly; the payload is
+            # already fully written and fsynced, so this stays crash-safe
+            # enough for a small local config file.
+            path.write_text(temporary_path.read_text(encoding="utf-8"), encoding="utf-8")
+            os.chmod(path, 0o600)
         temporary_path = None
     finally:
         if temporary_path is not None:
             try:
                 temporary_path.unlink()
-            except FileNotFoundError:
+            except OSError:
+                # A leftover temp file is harmless; never mask the real error.
                 pass
 
 

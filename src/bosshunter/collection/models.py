@@ -35,6 +35,14 @@ class PlatformCollectionRequest:
     max_pages: int = 3
     sort: str = "default"
     filters: dict[str, Any] = field(default_factory=dict)
+    # 每轮（rotation turn）最多处理的关键词数；0 表示不限制（旧行为，一次跑完
+    # 全部关键词）。用于多平台「按关键词边界轮换」：达到预算后采集器以
+    # status="rotation_break" 结束本轮，编排器切换到下一平台，下一轮再从
+    # 断点（已完成的词）之后继续，避免重复采集同一关键词。
+    max_keywords_per_turn: int = 0
+    # 本轮之前（同一任务的前几轮轮换）已完整采完的 (city, keyword)。
+    # 只在内存里传递、不落库，避免 BOSS 新任务跨运行跳过关键词。
+    completed_combos: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -134,3 +142,5 @@ class PlatformCollectionResult:
     new_job_ids: list[str] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     error: str = ""
+    # 本轮完整采完的 (city, keyword)，供编排器在下一轮轮换时跳过。
+    completed_combos: list[tuple[str, str]] = field(default_factory=list)

@@ -18,9 +18,17 @@ env/
 *.swp
 *.swo
 
-# Config with secrets
+# Config with secrets (real keys, personal settings)
 config.yaml
+config.yaml.*
 .*.credentials.yaml
+.*.credentials.yaml.*
+*credentials*.tmp
+
+# Atomic-write / editor temp files (may contain snapshots of secrets)
+*.tmp
+.*.yaml.*.tmp
+*.yaml.*.tmp
 
 # Personal resume
 resume.md
@@ -43,6 +51,24 @@ src/bosshunter/web/frontend/dist/
 # Local generated artifacts
 output/
 tmp/
+.wbtmp/
+.pytest-tmp/
+.pytest-tmp*/
+.pytest_cache/
+.pytest_tmp/
+install.log
+
+# Root-level 8-char scratch files (e.g. 3352siz7, pvmfqxj_) - anchored to repo root
+/[A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_][A-Za-z0-9_]
+# Stray config schema snapshot with random suffix
+config_schema.json??????
+
+# Local memory / agent notes
+.workbuddy/
+
+# Backup snapshots of earlier config/code versions
+*.bak-*
+config.yamln3jCUr
 
 # OS
 .DS_Store

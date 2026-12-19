@@ -57,6 +57,52 @@ def inspect_zhilian_page(target: dict[str, Any] | None) -> dict[str, str]:
     return {"status": "unknown", "message": "智联页面状态检查未返回有效结果"}
 
 
+BOSS_PAGE_STATE_SCRIPT = """
+(() => {
+  const text = document.body ? document.body.innerText : '';
+  const url = String(location.href || '');
+  if (/\\/web\\/user(?:\\/|\\?|$)/i.test(url)) {
+    return JSON.stringify({status: 'login_required', message: 'BOSS 直聘跳转到登录页'});
+  }
+  const loginWall = /扫码登录|密码登录|验证码登录|立即登录注册/.test(text);
+  const hasExpectedContent = Boolean(document.querySelector(
+    '.job-card-wrap, .job-sec-text, .job-detail, .job-primary'
+  ));
+  if (loginWall && !hasExpectedContent) {
+    return JSON.stringify({status: 'login_required', message: 'BOSS 直聘页面显示登录入口，登录态可能已失效'});
+  }
+  if (hasExpectedContent) {
+    return JSON.stringify({status: 'ready', message: 'BOSS 直聘页面已加载职位内容，未发现登录墙'});
+  }
+  return JSON.stringify({status: 'unknown', message: '未识别到 BOSS 直聘职位内容'});
+})()
+"""
+
+
+def inspect_boss_page(target: dict[str, Any] | None) -> dict[str, str]:
+    """Inspect only the visible DOM state of an existing BOSS tab."""
+    if not isinstance(target, dict):
+        return {"status": "missing", "message": "未发现 BOSS 直聘页面"}
+    target_id = str(target.get("targetId") or target.get("id") or "").strip()
+    if not target_id:
+        return {"status": "unknown", "message": "BOSS 直聘页面缺少可检查的标签页标识"}
+    try:
+        raw = evaluate(target_id, BOSS_PAGE_STATE_SCRIPT, timeout=5)
+    except Exception:
+        return {"status": "unknown", "message": "BOSS 直聘页面状态检查失败，请重新检查浏览器连接"}
+
+    if isinstance(raw, dict):
+        return {str(key): str(value) for key, value in raw.items()}
+    if isinstance(raw, str):
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            return {str(key): str(value) for key, value in payload.items()}
+    return {"status": "unknown", "message": "BOSS 直聘页面状态检查未返回有效结果"}
+
+
 def run_browser_diagnostics(config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Collect Browser Runtime readiness state."""
     node = check_node_available()
@@ -70,6 +116,7 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None) -> dict[str, A
         health = runtime_health(config) or health
     boss_tab = find_boss_tab() if runtime_ready else None
     zhilian_tab = find_zhilian_tab() if runtime_ready else None
+    boss_page = inspect_boss_page(boss_tab) if runtime_ready and boss_tab else None
     zhilian_page = inspect_zhilian_page(zhilian_tab) if runtime_ready and zhilian_tab else None
     browser_product, browser_name = _browser_identity(health)
 
@@ -90,6 +137,7 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None) -> dict[str, A
         "chrome": isinstance(targets, list),
         "targets": targets or [],
         "boss_tab": boss_tab,
+        "boss_page": boss_page,
         "zhilian_tab": zhilian_tab,
         "zhilian_page": zhilian_page,
         "errors": errors,

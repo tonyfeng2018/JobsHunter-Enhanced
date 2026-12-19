@@ -29,7 +29,7 @@ def quick_score(job: dict, config: dict) -> tuple[int, str]:
     if blocked_company:
         return 0, f"触发公司屏蔽: {blocked_company}"
 
-    if _ANONYMOUS_COMPANY_PATTERN.search(company):
+    if profile.get("filter_anonymous_company", True) and _ANONYMOUS_COMPANY_PATTERN.search(company):
         return 0, "匿名公司岗位"
 
     breaker = matching_deal_breaker(title, deal_breakers)

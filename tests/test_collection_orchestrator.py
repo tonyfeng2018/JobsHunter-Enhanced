@@ -300,20 +300,25 @@ class CollectionOrchestratorTests(TestCase):
         self.assertEqual(result["platforms"]["zhilian"]["reason_code"], "login_required")
         self.assertEqual(result["platforms"]["boss"]["new"], 1)
 
-    def test_non_login_block_still_stops_the_remaining_queue(self):
+    def test_platform_local_block_does_not_cancel_queued_platforms(self):
+        # Regression: a BOSS captcha left 猎聘 stuck at "queued" forever, so a
+        # 2-hour run produced zero liepin jobs. A platform-local block must only
+        # end that platform; the rest of the queue still runs.
         events = []
         registry = CollectorRegistry({
             "zhilian": lambda: _BlockedCollector("zhilian", events, "rate_limit"),
-            "boss": lambda: _FakeCollector("boss", events, [_candidate("boss", "not-started")]),
+            "boss": lambda: _FakeCollector("boss", events, [_candidate("boss", "started-anyway")]),
         })
         with tempfile.TemporaryDirectory() as tmp:
             result = CollectionOrchestrator(
                 {}, db_path=Path(tmp) / "collection.db", registry=registry
             ).run(_options(order=["zhilian", "boss"]))
 
-        self.assertEqual(events, ["start:zhilian"])
+        self.assertEqual(events, ["start:zhilian", "start:boss"])
         self.assertEqual(result["status"], "completed_with_errors")
-        self.assertEqual(result["platforms"]["boss"]["status"], "queued")
+        self.assertEqual(result["platforms"]["zhilian"]["reason_code"], "rate_limit")
+        self.assertEqual(result["platforms"]["boss"]["status"], "completed")
+        self.assertEqual(result["platforms"]["boss"]["new"], 1)
 
     def test_legacy_search_values_override_empty_platform_defaults(self):
         result = normalize_collection_options({
@@ -642,3 +647,212 @@ class OrchestrationFlowTests(TestCase):
                 )
         self.assertEqual(result["status"], "completed_with_errors")
         self.assertEqual(result["collected_job_ids"], ["new-1"])
+
+
+class _RotatingCollector:
+    """模拟一个按关键词边界轮换的采集器：前 N 轮返回 rotation_break，之后完成。"""
+
+    def __init__(self, platform, events, *, turns_until_done, budgets):
+        self.platform = platform
+        self.events = events
+        self.turns_until_done = turns_until_done
+        self.budgets = budgets
+        self.calls = 0
+
+    def collect(self, request, hooks):
+        self.calls += 1
+        self.events.append(f"{self.platform}:turn{self.calls}")
+        self.budgets.append(request.max_keywords_per_turn)
+        if self.calls < self.turns_until_done:
+            return PlatformCollectionResult(self.platform, "rotation_break", "rotation_break", "轮换中断")
+        return PlatformCollectionResult(self.platform, "completed", "search_exhausted", "已完成")
+
+
+class RotationOrchestratorTests(TestCase):
+    """按关键词边界轮换的编排调度。"""
+
+    def _rotation_options(self):
+        options = _options(order=["boss", "liepin"])
+        options["platforms"]["boss"]["max_keywords_per_turn"] = 3
+        options["platforms"]["liepin"]["max_keywords_per_turn"] = 1
+        return options
+
+    def test_rotation_visits_platforms_in_rounds_and_dedups_final_results(self):
+        events = []
+        budgets = []
+        boss = _RotatingCollector("boss", events, turns_until_done=2, budgets=budgets)
+        liepin = _RotatingCollector("liepin", events, turns_until_done=2, budgets=budgets)
+        registry = CollectorRegistry({"boss": lambda: boss, "liepin": lambda: liepin})
+        config = {"collection": {"rotation": {"enabled": True, "keywords_per_turn": {"boss": 3, "liepin": 1}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = CollectionOrchestrator(
+                config, db_path=Path(tmp) / "rotation.db", registry=registry,
+            ).run(self._rotation_options())
+
+        self.assertEqual(events, ["boss:turn1", "liepin:turn1", "boss:turn2", "liepin:turn2"])
+        # boss 无新增岗位会被补记为 completed_with_shortage（无新岗位）。
+        self.assertEqual(result["status"], "completed_with_shortage")
+        # 每轮每平台应拿到配置里的关键词预算（config 覆盖 raw options）。
+        self.assertEqual(budgets, [3, 1, 3, 1])
+        # 轮换中间结果（rotation_break）不应出现在最终 results 里。
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual({r["platform"] for r in result["results"]}, {"boss", "liepin"})
+        self.assertEqual({r["status"] for r in result["results"]}, {"completed", "completed_with_shortage"})
+
+    def test_rotation_disabled_runs_each_platform_once(self):
+        events = []
+        budgets = []
+        boss = _RotatingCollector("boss", events, turns_until_done=1, budgets=budgets)
+        liepin = _RotatingCollector("liepin", events, turns_until_done=1, budgets=budgets)
+        registry = CollectorRegistry({"boss": lambda: boss, "liepin": lambda: liepin})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = CollectionOrchestrator(
+                {}, db_path=Path(tmp) / "rotation.db", registry=registry,
+            ).run(self._rotation_options())
+
+        # 未启用轮换时 max_keywords_per_turn 被重置为 0，每个平台只跑一次。
+        self.assertEqual(events, ["boss:turn1", "liepin:turn1"])
+        self.assertEqual(budgets, [0, 0])
+        self.assertEqual(result["status"], "completed_with_shortage")
+
+    def test_rotation_enabled_single_platform_runs_all_keywords(self):
+        """单平台采集不应被「每轮 3 个词」的轮换预算截断（# 一开始采集就结束）。"""
+        seen = []
+
+        class SingleCollector:
+            platform = "boss"
+
+            def collect(self, request, hooks):
+                seen.append((request.max_keywords_per_turn, tuple(request.keywords)))
+                return PlatformCollectionResult("boss", "completed", "search_exhausted", "已完成")
+
+        config = {"collection": {"rotation": {
+            "enabled": True, "keywords_per_turn": {"boss": 3, "liepin": 1},
+        }}}
+        options = _options(order=["boss"])
+        options["platforms"]["boss"]["keywords"] = ["运营", "内容", "研究员", "区块链"]
+        registry = CollectorRegistry({"boss": SingleCollector})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = CollectionOrchestrator(
+                config, db_path=Path(tmp) / "single.db", registry=registry,
+            ).run(options)
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], 0, "单平台不应带轮换预算")
+        self.assertEqual(seen[0][1], ("运营", "内容", "研究员", "区块链"))
+        self.assertEqual(len(result["results"]), 1)
+        self.assertNotEqual(result["results"][0]["status"], "rotation_break")
+
+    def test_rotation_passes_completed_combos_back_into_next_turn(self):
+        seen = []
+
+        class ComboCollector:
+            def __init__(self, platform):
+                self.platform = platform
+                self.calls = 0
+
+            def collect(self, request, hooks):
+                self.calls += 1
+                seen.append((self.platform, tuple(request.completed_combos)))
+                if self.calls == 1:
+                    return PlatformCollectionResult(
+                        self.platform, "rotation_break", "rotation_break", "轮换中断",
+                        completed_combos=[("北京", "AI")],
+                    )
+                return PlatformCollectionResult(self.platform, "completed", "search_exhausted", "已完成")
+
+        instances: dict[str, ComboCollector] = {}
+
+        def factory(platform):
+            def build():
+                # 同一平台跨轮复用同一个实例，才能模拟"第二轮已完成"的行为。
+                if platform not in instances:
+                    instances[platform] = ComboCollector(platform)
+                return instances[platform]
+            return build
+
+        registry = CollectorRegistry({"boss": factory("boss"), "liepin": factory("liepin")})
+        config = {"collection": {"rotation": {"enabled": True, "keywords_per_turn": {"boss": 1, "liepin": 1}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = CollectionOrchestrator(
+                config, db_path=Path(tmp) / "rotation.db", registry=registry,
+            ).run(self._rotation_options())
+
+        # 第一轮两个平台都没拿到已完成词；第二轮 BOSS 应收到自己上一轮回报的词。
+        self.assertEqual(seen, [
+            ("boss", ()), ("liepin", ()),
+            ("boss", (("北京", "AI"),)), ("liepin", (("北京", "AI"),)),
+        ])
+        self.assertEqual(result["status"], "completed_with_shortage")
+
+    def test_platform_block_stops_rotation_without_cancelling_other_platform(self):
+        events = []
+
+        class CaptchaThenCollector:
+            platform = "boss"
+
+            def collect(self, request, hooks):
+                events.append("boss:blocked")
+                return PlatformCollectionResult(self.platform, "blocked", "captcha", "验证码")
+
+        liepin = _RotatingCollector("liepin", events, turns_until_done=2, budgets=[])
+        registry = CollectorRegistry({
+            "boss": lambda: CaptchaThenCollector(),
+            "liepin": lambda: liepin,
+        })
+        config = {"collection": {"rotation": {"enabled": True, "keywords_per_turn": {"boss": 3, "liepin": 1}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = CollectionOrchestrator(
+                config, db_path=Path(tmp) / "rotation.db", registry=registry,
+            ).run(self._rotation_options())
+
+        # BOSS 验证码只结束 BOSS，猎聘仍应跑完自己的轮次到完成。
+        self.assertEqual(events, ["boss:blocked", "liepin:turn1", "liepin:turn2"])
+        self.assertEqual(result["status"], "completed_with_errors")
+        self.assertEqual(result["platforms"]["boss"]["reason_code"], "captcha")
+        self.assertEqual(result["platforms"]["liepin"]["status"], "completed")
+
+
+class RotationConfigNormalizeTests(TestCase):
+    """normalize_collection_options 读取 rotation 配置。"""
+
+    def _rotation_config(self, order, enabled=True, per_turn=None):
+        return {
+            "collection": {"default_order": order, "rotation": {
+                "enabled": enabled,
+                "keywords_per_turn": per_turn or {},
+            }},
+            "platforms": {
+                "boss": {"enabled": True, "search": {"keywords": ["AI"], "cities": ["北京"]}},
+                "liepin": {"enabled": True, "search": {"keywords": ["AI"], "cities": ["北京"]}},
+            },
+        }
+
+    def test_rotation_enabled_sets_per_platform_budgets(self):
+        result = normalize_collection_options(
+            self._rotation_config(["boss", "liepin"], per_turn={"boss": 3, "liepin": 1})
+        )
+        self.assertEqual(result["platforms"]["boss"]["max_keywords_per_turn"], 3)
+        self.assertEqual(result["platforms"]["liepin"]["max_keywords_per_turn"], 1)
+
+    def test_rotation_disabled_yields_zero_budgets(self):
+        result = normalize_collection_options(
+            self._rotation_config(["boss", "liepin"], enabled=False, per_turn={"boss": 3, "liepin": 1})
+        )
+        self.assertEqual(result["platforms"]["boss"]["max_keywords_per_turn"], 0)
+        self.assertEqual(result["platforms"]["liepin"]["max_keywords_per_turn"], 0)
+
+    def test_single_platform_discards_rotation_budget(self):
+        result = normalize_collection_options(
+            self._rotation_config(["boss", "liepin"], per_turn={"boss": 3, "liepin": 1}),
+            {"platform_order": ["boss"], "platforms": {"boss": {}}},
+        )
+        self.assertEqual(result["platform_order"], ["boss"])
+        self.assertEqual(result["platforms"]["boss"]["max_keywords_per_turn"], 0)
+
+    def test_rotation_unlisted_platform_falls_back_to_default_one(self):
+        result = normalize_collection_options(
+            self._rotation_config(["boss", "liepin"], per_turn={"boss": 3})
+        )
+        self.assertEqual(result["platforms"]["boss"]["max_keywords_per_turn"], 3)
+        self.assertEqual(result["platforms"]["liepin"]["max_keywords_per_turn"], 1)

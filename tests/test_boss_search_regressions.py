@@ -199,6 +199,48 @@ class BossSearchRegressionTests(TestCase):
         self.assertEqual(browser.scrolls, 1)
         self.assertEqual([x[2] for x in self.checkpoints], [1])
 
+    def test_stalled_keyword_must_not_block_remaining_keywords(self):
+        """某个关键词翻不动（如 web3 只有一页）时，后面的关键词必须继续跑，
+        否则后面的词会被永久饿死（线上：产品经理 0 条）。"""
+        from urllib.parse import parse_qs, urlparse
+
+        class KeywordBrowser(SearchBrowser):
+            def __init__(self, per_keyword):
+                super().__init__([[card("placeholder")]])
+                self.per_keyword = per_keyword
+
+            def _enter(self, url):
+                if "/job_detail/" in url:
+                    return
+                keyword = (parse_qs(urlparse(url).query).get("query") or [""])[0]
+                self.page = 0
+                self.batches = self.per_keyword.get(keyword) or []
+
+            def open(self, url, **_):
+                target = super().open(url)
+                self._enter(url)
+                return target
+
+            def navigate(self, target, url):
+                opened = super().navigate(target, url)
+                self._enter(url)
+                return opened
+
+        browser = KeywordBrowser({"web3": [[card("w3-1")]], "产品经理": [[card("pm-1")]]})
+        result = self.collector(browser).collect(
+            PlatformCollectionRequest("boss", ["web3", "产品经理"], ["北京"], {}, max_pages=3),
+            self.hooks(),
+        )
+
+        self.assertEqual(sorted(c.source_job_id for c in self.seen), ["pm-1", "w3-1"])
+        self.assertEqual(len(self.saved), 2)
+        self.assertEqual(result.status, "completed_with_shortage")
+        self.assertEqual(result.reason_code, "search_page_not_advanced")
+        self.assertEqual(
+            [e.get("keyword") for e in self.events if e.get("phase") == "keyword_exhausted"],
+            ["web3", "产品经理"],
+        )
+
     def test_resume_rebuilds_scroll_list_without_reprocessing_completed_batch(self):
         browser = SearchBrowser([[card("a")], [card("a"), card("b")],
                                  [card("a"), card("b"), card("c")]])

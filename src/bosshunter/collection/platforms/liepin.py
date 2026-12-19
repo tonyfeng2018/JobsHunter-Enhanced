@@ -117,6 +117,9 @@ JS_EXTRACT_LIST = r"""
 (function () {
     var text = (document.body && document.body.innerText) || '';
     var pageText = text + ' ' + (document.title || '');
+    if (location.hostname === 'safe.liepin.com' || /账号行为异常|短信验证|请进行短信验证|安全中心|verifysms/.test(pageText + ' ' + location.href)) {
+        return JSON.stringify({status: 'verification', jobs: []});
+    }
     if (/滑动验证|安全验证|访问过于频繁|请完成安全验证|人机验证|网络异常/.test(pageText)) {
         return JSON.stringify({status: 'blocked', jobs: []});
     }
@@ -236,16 +239,37 @@ class LiepinCollector:
         browser: LiepinBrowser | None = None,
         sleep: Callable[[float], None] = time.sleep,
         uniform: Callable[[float, float], float] = random.SystemRandom().uniform,
-        detail_delay_range: tuple[float, float] = (DETAIL_DELAY_MIN_SECONDS, DETAIL_DELAY_MAX_SECONDS),
-        page_delay_range: tuple[float, float] = (PAGE_DELAY_MIN_SECONDS, PAGE_DELAY_MAX_SECONDS),
+        detail_delay_range: tuple[float, float] | None = None,
+        page_delay_range: tuple[float, float] | None = None,
     ):
         self.config = config or {}
         self.safety_conn = safety_conn
         self.browser = browser or LiepinBrowser(navigate_action=browser_navigate)
         self.sleep = sleep
         self.uniform = uniform
-        self.detail_delay_range = detail_delay_range
-        self.page_delay_range = page_delay_range
+        collection_cfg = self.config.get("collection", {}) if isinstance(self.config.get("collection"), dict) else {}
+
+        def setting(name: str, fallback: float, minimum: float = 5.0) -> float:
+            try:
+                return max(minimum, float(collection_cfg.get(name, fallback)))
+            except (TypeError, ValueError):
+                return fallback
+
+        def delay_range(explicit: tuple[float, float] | None, prefix: str, fallback: tuple[float, float]) -> tuple[float, float]:
+            if explicit is not None:
+                low, high = explicit
+            else:
+                low = setting(f"liepin_{prefix}_delay_min_seconds", fallback[0])
+                high = setting(f"liepin_{prefix}_delay_max_seconds", fallback[1])
+            return (min(low, high), max(low, high))
+
+        self.detail_delay_range = delay_range(
+            detail_delay_range, "detail", (DETAIL_DELAY_MIN_SECONDS, DETAIL_DELAY_MAX_SECONDS),
+        )
+        self.page_delay_range = delay_range(
+            page_delay_range, "page", (PAGE_DELAY_MIN_SECONDS, PAGE_DELAY_MAX_SECONDS),
+        )
+        self.keyword_delay_range = delay_range(None, "keyword", (120.0, 240.0))
 
     @staticmethod
     def build_search_url(request: PlatformCollectionRequest, city: str, keyword: str, page: int = 1) -> str:
@@ -329,7 +353,14 @@ class LiepinCollector:
         # 词级断点续采：跳过最近 N 小时内已完成的 (city, keyword) 组合。
         collected_combos: set[tuple[str, str]] = set()
         if self.safety_conn is not None:
+            # prune 用「配置里的全量关键词」，而非 request.keywords 子集，
+            # 避免多平台轮换时误删其它批次词的完成记录。
             all_keywords = set(request.keywords)
+            platforms_cfg = self.config.get("platforms", {}) if isinstance(self.config.get("platforms"), dict) else {}
+            liepin_cfg = platforms_cfg.get("liepin", {}) if isinstance(platforms_cfg.get("liepin"), dict) else {}
+            liepin_search = liepin_cfg.get("search", {}) if isinstance(liepin_cfg.get("search"), dict) else {}
+            if isinstance(liepin_search.get("keywords"), list):
+                all_keywords |= {str(k).strip() for k in liepin_search["keywords"] if str(k).strip()}
             prune_collected_combos(self.safety_conn, "liepin", all_keywords)
             prune_page_progress(self.safety_conn, "liepin", all_keywords)
             collected_combos = get_collected_combos(
@@ -345,8 +376,14 @@ class LiepinCollector:
             return PlatformCollectionResult(self.platform, "completed", "day_off",
                                             "今日随机休息，跳过猎聘采集")
 
+        list_not_ready_any = False
+        processed_this_turn = 0
+        rotation_break = False
+        all_combos = [(city, keyword) for city in request.cities for keyword in request.keywords]
+        combo_index = -1
         for city in request.cities:
             for keyword in request.keywords:
+                combo_index += 1
                 if (city, keyword) in collected_combos:
                     hooks.on_event(phase="completed_keyword", keyword=keyword, city=city,
                                    message=f"猎聘 {keyword} 断点续采：{self._resume_ttl_hours()}h 内已完成，整词跳过")
@@ -372,6 +409,7 @@ class LiepinCollector:
                     return PlatformCollectionResult(self.platform, "failed", "browser_disconnected", "无法打开猎聘搜索页")
                 if not self._navigate(hooks, target_id, search_url, "猎聘搜索页"):
                     return PlatformCollectionResult(self.platform, "failed", "browser_disconnected", "猎聘搜索页导航失败")
+                mark_complete = True
                 try:
                     for page in range(start_page, request.max_pages + 1):
                         if hooks.stop_event is not None and hooks.stop_event.is_set():
@@ -395,15 +433,41 @@ class LiepinCollector:
                                 break
                             if attempt + 1 < RENDER_POLL_ATTEMPTS and self._wait(hooks, RENDER_POLL_INTERVAL_SECONDS):
                                 return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
+                        if status == "verification":
+                            return PlatformCollectionResult(
+                                self.platform, "blocked", "verification_required",
+                                "猎聘账号触发短信安全验证（账号行为异常），请在 Chrome 中完成验证后重新采集",
+                            )
                         if status == "blocked":
                             return PlatformCollectionResult(self.platform, "blocked", "rate_limit", "猎聘出现验证或限流信号，已停止整个平台任务")
                         if status == "empty":
                             break
                         if status == "waiting":
-                            return PlatformCollectionResult(
-                                self.platform, "completed_with_shortage", "list_not_ready",
-                                "猎聘列表页渲染超时，保留上一完整页断点，下次重试",
-                            )
+                            # 列表在轮询窗口内仍未就绪，可能是懒加载未触发或已翻到结果尾。
+                            # 再滚动到底并多等一轮；仍无岗位则视为该词已采尽，转下一个关键词，
+                            # 而不是中断整个平台任务（此前会导致后续关键词永远执行不到）。
+                            self.browser.scroll(target_id, y=4200)
+                            if self._wait(hooks, 2.0):
+                                return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
+                            payload = _payload(self.browser.evaluate(target_id, JS_EXTRACT_LIST))
+                            status = str(payload.get("status") or "selector_changed")
+                            if status == "verification":
+                                return PlatformCollectionResult(
+                                    self.platform, "blocked", "verification_required",
+                                    "猎聘账号触发短信安全验证（账号行为异常），请在 Chrome 中完成验证后重新采集",
+                                )
+                            if status == "blocked":
+                                return PlatformCollectionResult(self.platform, "blocked", "rate_limit",
+                                                                "猎聘出现验证或限流信号，已停止整个平台任务")
+                            if status != "ready":
+                                hooks.on_event(phase="keyword_exhausted", keyword=keyword, city=city, page=page,
+                                               message=f"猎聘 {keyword} 第 {page} 页无更多岗位，视为该词采尽，转下一个关键词")
+                                if page == start_page == 1:
+                                    # 本次运行该词首屏就没渲染出来（无任何已采页）：
+                                    # 保留断点供下次重试，但仍继续其余关键词，避免整平台卡死。
+                                    list_not_ready_any = True
+                                    mark_complete = False
+                                break
                         if status != "ready" or not isinstance(payload.get("jobs"), list):
                             return PlatformCollectionResult(self.platform, "blocked", "selector_changed", "猎聘列表页结构与预期不一致")
 
@@ -488,9 +552,41 @@ class LiepinCollector:
                             upsert_page_progress(self.safety_conn, "liepin", city, keyword, page)
                 finally:
                     self.browser.close_tab(target_id)
-                if self.safety_conn is not None:
+                if self.safety_conn is not None and mark_complete:
                     mark_combo_collected(self.safety_conn, "liepin", city, keyword)
                     delete_page_progress(self.safety_conn, "liepin", city, keyword)
+                # 按关键词边界轮换：只有真正进入采集流程的词计数（断点跳过的词不计）。
+                # 达到每轮预算且后面还有未完成词时，中断本平台、让编排器切换，
+                # 下一轮再从断点继续。
+                processed_this_turn += 1
+                if (
+                    request.max_keywords_per_turn
+                    and processed_this_turn >= request.max_keywords_per_turn
+                    and any((c, k) not in collected_combos for c, k in all_combos[combo_index + 1:])
+                ):
+                    rotation_break = True
+                    break
+                if (city, keyword) != (request.cities[-1], request.keywords[-1]):
+                    keyword_delay = self.uniform(*self.keyword_delay_range)
+                    hooks.on_event(
+                        phase="pacing", keyword=keyword, city=city,
+                        message=f"关键词切换休息 {keyword_delay:.0f} 秒，降低连续访问频率",
+                    )
+                    if self._wait(hooks, keyword_delay):
+                        return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
+            if rotation_break:
+                break
+        if rotation_break:
+            return PlatformCollectionResult(
+                self.platform, "rotation_break", "rotation_break",
+                f"猎聘本轮按关键词边界处理了 {processed_this_turn} 个关键词，"
+                f"已切换到下一平台，剩余未完成关键词将在后续轮次继续",
+            )
+        if list_not_ready_any:
+            return PlatformCollectionResult(
+                self.platform, "completed_with_shortage", "list_not_ready",
+                "猎聘部分关键词列表页未就绪，已跳过并继续其余关键词，下次重试",
+            )
         return PlatformCollectionResult(self.platform, "completed", "search_exhausted", "猎聘搜索结果已采集完毕")
 
     @staticmethod

@@ -31,6 +31,12 @@ from bosshunter.outsourcing import load_rules
 
 
 SUPPORTED_PLATFORMS = {"boss", "zhilian", "51job", "liepin"}
+
+# Reasons that indicate the whole collection queue cannot continue (browser
+# gone, user stopped). Every other block — captcha, rate_limit, login_required,
+# verification_required, blocked, selector_changed — is local to the platform
+# that produced it, so the remaining platforms must still be attempted.
+_QUEUE_WIDE_STOP_REASONS = {"user_stopped", "browser_disconnected"}
 SORT_OPTIONS = {
     "boss": {"default", "newest"},
     "zhilian": {"default", "newest"},
@@ -48,6 +54,27 @@ def _clean_strings(values: Any) -> list[str]:
         if cleaned and cleaned not in result:
             result.append(cleaned)
     return result
+
+
+def _rotation_keywords_per_turn(config: dict[str, Any] | None, platform: str) -> int:
+    """Read the per-platform keyword budget for keyword-boundary rotation.
+
+    ``collection.rotation.keywords_per_turn`` maps a platform id to the number of
+    keywords it should process per round before handing off to the next platform.
+    A missing entry falls back to ``default`` (1 when rotation is enabled). Returns
+    0 when rotation is disabled, which keeps the legacy "run every keyword once,
+    then stop" behaviour untouched.
+    """
+    collection = config.get("collection") if isinstance(config, dict) and isinstance(config.get("collection"), dict) else {}
+    rotation = collection.get("rotation") if isinstance(collection.get("rotation"), dict) else {}
+    if not rotation.get("enabled"):
+        return 0
+    per_turn = rotation.get("keywords_per_turn") if isinstance(rotation.get("keywords_per_turn"), dict) else {}
+    raw = per_turn.get(platform, per_turn.get("default", 1))
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return 1
 
 
 def normalize_collection_options(config: dict[str, Any], raw_options: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -102,6 +129,9 @@ def normalize_collection_options(config: dict[str, Any], raw_options: dict[str, 
             "filters": normalize_boss_search_filters(base.get("filters")) if platform == "boss" else {},
         }
 
+    for platform in platforms:
+        platforms[platform]["max_keywords_per_turn"] = _rotation_keywords_per_turn(config, platform)
+
     order = supplied.get("platform_order")
     if order is None:
         configured_order = config.get("collection", {}).get("default_order") if isinstance(config.get("collection"), dict) else None
@@ -127,6 +157,12 @@ def normalize_collection_options(config: dict[str, Any], raw_options: dict[str, 
     if supplied.get("resume_run_id"):
         options["resume_run_id"] = supplied["resume_run_id"]
     normalized = validate_collection_options(options)
+    # 「每轮关键词预算」只在多平台轮换时有意义。单平台采集（含断点续采）
+    # 若带着预算运行，采集器跑完前几个词就返回 rotation_break，编排器又没有
+    # 第二个平台可切换，会把中间态归一成 completed，表现为「刚开始就结束」。
+    if len(normalized["platform_order"]) < 2:
+        for platform_options in normalized["platforms"].values():
+            platform_options["max_keywords_per_turn"] = 0
     if "boss" in normalized["platform_order"]:
         effective = {"profile": config.get("profile", {}), "platforms": {
             "boss": {"search": {"filters": normalized["platforms"]["boss"]["filters"]}},
@@ -211,6 +247,12 @@ def validate_collection_options(options: dict[str, Any]) -> dict[str, Any]:
         sort = str(value.get("sort") or "default").strip()
         if sort not in SORT_OPTIONS[platform]:
             raise ValueError(f"{platform} 排序方式无效")
+        try:
+            max_keywords_per_turn = int(value.get("max_keywords_per_turn", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{platform} 每轮关键词预算必须是整数") from exc
+        if max_keywords_per_turn < 0:
+            raise ValueError(f"{platform} 每轮关键词预算不能为负数")
         normalized["platforms"][platform] = {
             "keywords": keywords,
             "cities": cities,
@@ -218,6 +260,7 @@ def validate_collection_options(options: dict[str, Any]) -> dict[str, Any]:
             "max_pages": max_pages,
             "sort": sort,
             "filters": normalize_boss_search_filters(value.get("filters")) if platform == "boss" else {},
+            "max_keywords_per_turn": max_keywords_per_turn,
         }
     return normalized
 
@@ -383,13 +426,46 @@ class CollectionOrchestrator:
             save_boss_checkpoint(conn, self.run_id, checkpoint_pages)
 
         try:
-            for index, platform in enumerate(order, start=1):
+            rotation_budgets = {
+                platform: int(options["platforms"][platform].get("max_keywords_per_turn", 0) or 0)
+                for platform in order
+            }
+            # 轮换仅在「非继续原任务 + 多平台 + 存在每轮关键词预算」时生效。
+            # 继续原任务（resume）强制单平台 BOSS，轮换语义不适用。
+            rotation_active = (
+                not resume_id
+                and len(order) > 1
+                and any(budget > 0 for budget in rotation_budgets.values())
+            )
+            # 防御性兜底：任何不走轮换的场景（单平台、续采、轮换关闭）都把
+            # 预算清零，确保采集器一次跑完本平台的全部关键词。
+            if not rotation_active:
+                for platform in order:
+                    options["platforms"][platform]["max_keywords_per_turn"] = 0
+
+            # 轮换下每个平台会跑多轮，需要跨轮累计计数与新增岗位，
+            # 否则面板和最终结果只反映最后一轮。
+            turn_totals: dict[str, dict[str, int]] = {
+                platform: {"seen": 0, "new": 0, "duplicate": 0, "filtered": 0, "parse_failed": 0, "save_failed": 0}
+                for platform in order
+            }
+            turn_new_ids: dict[str, list[str]] = {platform: [] for platform in order}
+            # 每个平台在本次任务内已完整采完的 (city, keyword)：由采集器在
+            # rotation_break 时回报，下一轮再传回去，保证同一个词只采一次。
+            rotation_progress: dict[str, list[tuple[str, str]]] = {platform: [] for platform in order}
+
+            def execute_platform(platform: str, index: int) -> PlatformCollectionResult:
+                """Run one platform for at most its per-turn keyword budget."""
                 if self.stop_event is not None and self.stop_event.is_set():
                     states[platform]["status"] = "stopped"
                     states[platform]["reason_code"] = "user_stopped"
-                    break
+                    return PlatformCollectionResult(platform, "stopped", "user_stopped", "用户已停止")
                 raw = options["platforms"][platform]
-                request = PlatformCollectionRequest(platform=platform, **raw)
+                request = PlatformCollectionRequest(
+                    platform=platform,
+                    completed_combos=tuple(rotation_progress[platform]),
+                    **raw,
+                )
                 states[platform]["status"] = "running"
                 self._persist(states, all_new_ids, platform, status="running")
                 processor = _SharedProcessor(
@@ -405,6 +481,15 @@ class CollectionOrchestrator:
                     processor.error_records = list(previous["platform_states"].get(platform, {}).get("error_records") or [])[-200:]
                     for name in ("seen", "duplicate", "filtered", "parse_failed", "save_failed"):
                         setattr(processor.progress, name, int(previous["platform_states"].get(platform, {}).get(name) or 0))
+                # 轮换会为同一平台开多轮：每轮都是新的 processor，进度计数会从 0
+                # 重新开始。这里用上一轮累计值做种，保证面板/结果里的 seen、new
+                # 等数字是本次任务的累计值，而不是最后一轮的片段。
+                seed = turn_totals[platform]
+                for name, value in seed.items():
+                    if name != "new" and value:
+                        setattr(processor.progress, name, value)
+                if turn_new_ids[platform]:
+                    processor.new_job_ids = list(turn_new_ids[platform])
                 prior_save_failures = processor.progress.save_failed
                 # Bind the processor into the callback after construction so the
                 # current platform's progress is not confused with prior IDs.
@@ -451,7 +536,6 @@ class CollectionOrchestrator:
                         f"重复 {processor.progress.duplicate} 条，过滤 {processor.progress.filtered} 条，"
                         f"解析失败 {processor.progress.parse_failed} 条，保存失败 {processor.progress.save_failed} 条"
                     )
-                platform_results.append(result)
                 states[platform].update({
                     "status": result.status,
                     "new": len(result.new_job_ids),
@@ -470,24 +554,83 @@ class CollectionOrchestrator:
                 })
                 all_new_ids.extend(result.new_job_ids)
                 self._persist(states, all_new_ids, platform, stop_reason=result.reason_code, error=result.error)
-                # A login wall belongs to the current recruitment platform:
-                # keep its blocked result but let independent later platforms
-                # continue. Other unknown/risk blocks remain queue-wide until
-                # they have an equally explicit platform-local classification.
-                if (
-                    (result.status == "blocked" and result.reason_code != "login_required")
-                    or result.reason_code in {"user_stopped", "browser_disconnected"}
-                    or (self.stop_event and self.stop_event.is_set())
-                ):
+                # 记录本平台的累计计数，供下一轮（若有）做种使用。
+                turn_totals[platform] = {
+                    "seen": processor.progress.seen,
+                    "new": len(processor.new_job_ids),
+                    "duplicate": processor.progress.duplicate,
+                    "filtered": processor.progress.filtered,
+                    "parse_failed": processor.progress.parse_failed,
+                    "save_failed": processor.progress.save_failed,
+                }
+                turn_new_ids[platform] = list(processor.new_job_ids)
+                if result.completed_combos:
+                    rotation_progress[platform].extend(
+                        combo for combo in result.completed_combos
+                        if combo not in rotation_progress[platform]
+                    )
+                return result
+
+            pending = list(order)
+            total_combos = sum(
+                len(options["platforms"][p]["keywords"]) * len(options["platforms"][p]["cities"])
+                for p in order
+            )
+            # 每个轮换轮至少推进一个词，因此轮数上限小于关键词组合总数即可安全兜底。
+            max_rounds = (max(total_combos, 1) + len(order) + 2) if rotation_active else 1
+            for _round in range(max_rounds):
+                if not pending:
                     break
+                made_rotation_progress = False
+                queue_stopped = False
+                for index, platform in enumerate(order, start=1):
+                    if platform not in pending:
+                        continue
+                    result = execute_platform(platform, index)
+                    platform_results.append(result)
+                    if result.status == "rotation_break":
+                        # 按关键词边界轮换：该平台本轮预算已用完，保留待下一轮。
+                        made_rotation_progress = True
+                    else:
+                        pending.remove(platform)
+                    # Platform-local blocks must not cancel platforms that have not
+                    # started yet. A BOSS captcha never prevents 猎聘 from working,
+                    # and cancelling the queue here made the second platform silently
+                    # report "queued" forever. Only queue-wide faults stop the rest.
+                    if (
+                        result.reason_code in _QUEUE_WIDE_STOP_REASONS
+                        or (self.stop_event and self.stop_event.is_set())
+                    ):
+                        queue_stopped = True
+                        break
+                if queue_stopped:
+                    break
+                # 安全兜底：本轮没有任何平台发生轮换推进（都返回了终态）但仍有
+                # 待处理平台时，说明实现异常，强制退出避免死循环。
+                if pending and not made_rotation_progress:
+                    break
+
+            # 若因轮数兜底或用户停止停在轮换中断上，把该平台最后一条结果
+            # 归一为终态，避免"轮换中间态"被当成失败或从结果里消失。
+            last_by_platform: dict[str, PlatformCollectionResult] = {}
+            for result in platform_results:
+                last_by_platform[result.platform] = result
+            for result in last_by_platform.values():
+                if result.status == "rotation_break":
+                    result.status = "completed"
+                    result.reason_code = ""
+                    result.message = "本轮关键词预算已用尽，剩余关键词留待下次任务继续"
 
         finally:
             conn.close()
 
         unique_new_ids = list(dict.fromkeys(str(job_id) for job_id in all_new_ids if str(job_id)))
-        stopped = bool(self.stop_event and self.stop_event.is_set()) or any(r.reason_code == "user_stopped" for r in platform_results)
-        errors = any(r.status in {"blocked", "failed"} for r in platform_results)
-        shortages = any(r.status == "completed_with_shortage" for r in platform_results)
+        # 轮换会为同一平台产生多条中间结果（rotation_break），终态判定与返回
+        # 只保留每个平台的最终结果，避免把"轮换中断"误当失败或重复计数。
+        terminal_results = [result for result in platform_results if result.status != "rotation_break"]
+        stopped = bool(self.stop_event and self.stop_event.is_set()) or any(r.reason_code == "user_stopped" for r in terminal_results)
+        errors = any(r.status in {"blocked", "failed"} for r in terminal_results)
+        shortages = any(r.status == "completed_with_shortage" for r in terminal_results)
         outcome = "stopped" if stopped else "completed_with_errors" if errors else "completed_with_shortage" if shortages else "completed"
         if options["auto_score"] and unique_new_ids and not stopped:
             try:
@@ -506,7 +649,7 @@ class CollectionOrchestrator:
             "status": outcome,
             "platforms": states,
             "collected_job_ids": unique_new_ids,
-            "results": [result.__dict__ for result in platform_results],
+            "results": [result.__dict__ for result in terminal_results],
         }
 
     @staticmethod

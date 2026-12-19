@@ -114,6 +114,48 @@ class BossRiskDetectionTests(unittest.TestCase):
                 {"risk": "login_required", "evidence": "login_url"},
             ),
             (
+                # BOSS redirects a logged-out search to /web/user/ — this page
+                # renders the tab label "验证码登录/注册", which used to be
+                # classified as a captcha and triggered a bogus cooldown lock.
+                "login wall redirect",
+                {
+                    "url": "https://www.zhipin.com/web/user/",
+                    "title": "【BOSS直聘注册登录】boss直聘在线注册登录-BOSS直聘",
+                    "body": "客户服务热线: 400 065 5799\n找工作\n验证码登录/注册\nBOSS直聘APP扫码登录",
+                    "hasContent": False,
+                },
+                {"risk": "login_required", "evidence": "login_url"},
+            ),
+            (
+                "login wall on the bare login path",
+                {
+                    "url": "https://www.zhipin.com/web/user",
+                    "body": "扫码登录 密码登录",
+                    "hasContent": False,
+                },
+                {"risk": "login_required", "evidence": "login_url"},
+            ),
+            (
+                "login wall detected from the page body",
+                {
+                    "url": base,
+                    "body": "验证码登录/注册\nBOSS直聘APP扫码登录",
+                    "hasContent": False,
+                },
+                {"risk": "login_required", "evidence": "login_page"},
+            ),
+            (
+                # A real captcha challenge still has to be reported as captcha.
+                "real captcha challenge page",
+                {"url": base, "body": "请完成安全验证", "hasContent": False},
+                {"risk": "captcha", "evidence": "captcha_page"},
+            ),
+            (
+                "captcha wording that is not the login tab label",
+                {"url": base, "body": "请输入验证码后继续", "hasContent": False},
+                {"risk": "captcha", "evidence": "captcha_page"},
+            ),
+            (
                 "rate limit page",
                 {"url": base, "body": "操作频繁，请稍后再试", "hasContent": False},
                 {"risk": "rate_limit", "evidence": "rate_limit_page"},

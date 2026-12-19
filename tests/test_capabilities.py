@@ -12,12 +12,16 @@ class PlatformCapabilitiesTests(unittest.TestCase):
         self.assertTrue(platform_supports("boss", "monitor"))
 
     def test_new_platforms_are_read_only(self):
-        for platform in ("zhilian", "51job", "liepin"):
+        for platform in ("zhilian", "51job"):
             self.assertTrue(platform_supports(platform, "collect"))
             self.assertTrue(platform_supports(platform, "score"))
             self.assertTrue(platform_supports(platform, "greet"))
             self.assertFalse(platform_supports(platform, "deliver"))
             self.assertFalse(platform_supports(platform, "monitor"))
+        # 猎聘已接入与 BOSS 一致的自动投递，其余能力保持只读。
+        self.assertTrue(platform_supports("liepin", "collect"))
+        self.assertTrue(platform_supports("liepin", "deliver"))
+        self.assertFalse(platform_supports("liepin", "monitor"))
 
     def test_unknown_platform_supports_nothing(self):
         self.assertFalse(platform_supports("unknown", "collect"))

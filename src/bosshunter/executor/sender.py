@@ -27,6 +27,7 @@ from bosshunter.db import (
 from bosshunter.collection.capabilities import platform_supports
 from bosshunter.throttle import RequestThrottle, SendWindowChecker, ProgressiveBackoff, should_take_day_off
 from bosshunter.platform_safety import PlatformAccessGuard, PlatformSafetyStop
+from bosshunter.executor.liepin_sender import send_liepin_greeting_once
 
 console = Console()
 
@@ -210,6 +211,16 @@ def _detect_greet_popup(target_id: str) -> dict:
         if (preset) {
             return JSON.stringify({success: true, popup: true, kind: 'preset_greeting'});
         }
+
+        const contactedSwitch = Array.from(document.querySelectorAll('.dialog-wrap'))
+            .find((element) => {
+                if (!visible(element)) return false;
+                const text = (element.innerText || element.textContent || '').trim();
+                return /已沟通过|就新职位|更换沟通职位/.test(text);
+            });
+        if (contactedSwitch) {
+            return JSON.stringify({success: true, popup: true, kind: 'contacted_switch_dialog'});
+        }
         return JSON.stringify({success: true, popup: false, kind: null});
     })()
     """
@@ -265,6 +276,60 @@ def _confirm_preset_greeting(target_id: str) -> dict:
             "skip_backoff": True,
         }
     return {"success": True, "action": "preset_confirmed"}
+
+
+def _confirm_contacted_switch(target_id: str) -> dict:
+    """Confirm the "您与该Boss已沟通过，是否就新职位继续沟通" dialog.
+
+    BOSS blocks first contact with an already-contacted company behind this
+    modal. Confirming it switches the conversation to the new position so the
+    greeting can be delivered for the job that is actually being sent.
+    """
+    result = _parse_js_result(evaluate(target_id, """
+    (() => {
+        const visible = (element) => {
+            if (!element) return false;
+            const rect = element.getBoundingClientRect();
+            const style = getComputedStyle(element);
+            return !!(rect.width && rect.height && style.display !== 'none'
+                && style.visibility !== 'hidden' && style.pointerEvents !== 'none');
+        };
+        const dialog = Array.from(document.querySelectorAll('.dialog-wrap'))
+            .filter(visible)
+            .find((element) => /已沟通过|就新职位|更换沟通职位/.test(
+                (element.innerText || element.textContent || '').trim()
+            ));
+        if (!dialog) return JSON.stringify({success: false, error: 'contacted_switch_dialog_missing'});
+        const button = Array.from(dialog.querySelectorAll(
+            'span.boss-dialog__button, a.boss-dialog__button, button, a'
+        )).filter(visible).find((element) => {
+            const text = (element.innerText || element.textContent || '').trim();
+            return /沟通新职位$/.test(text) && text.length <= 12;
+        });
+        if (!button) return JSON.stringify({success: false, error: 'contacted_switch_button_missing'});
+        button.scrollIntoView({block: 'center', inline: 'center'});
+        const rect = button.getBoundingClientRect();
+        return JSON.stringify({
+            success: true,
+            x: rect.x + rect.width / 2,
+            y: rect.y + rect.height / 2
+        });
+    })()
+    """))
+    if not result.get("success"):
+        return {
+            **result,
+            "history_detail": "检测到已沟通过职位弹窗，但无法确认切换到新职位",
+            "skip_backoff": True,
+        }
+    if not click_at(target_id, f"{result['x']},{result['y']}"):
+        return {
+            "success": False,
+            "error": "contacted_switch_click_failed",
+            "history_detail": "已沟通过职位弹窗点击失败",
+            "skip_backoff": True,
+        }
+    return {"success": True, "action": "contacted_switch_confirmed"}
 
 
 def _submit_startchat_greeting(target_id: str, greeting: str) -> dict:
@@ -392,6 +457,12 @@ def _handle_greet_popup(
             "history_detail": "首次沟通弹窗缺少可验证的聊天地址，已停止发送且未切换前台",
             "skip_backoff": True,
         }
+    if state.get("kind") == "contacted_switch_dialog":
+        switched = _confirm_contacted_switch(target_id)
+        if not switched.get("success"):
+            return switched
+        time.sleep(2.5)
+        return {"success": True, "action": "contacted_switch_confirmed"}
     return {"success": True, "action": "no_popup"}
 
 
@@ -399,12 +470,21 @@ def _chat_target_matches_job(target_id: str, job: dict) -> bool:
     job_id = json.dumps(str(job.get("id") or ""), ensure_ascii=False)
     company = json.dumps(str(job.get("company") or ""), ensure_ascii=False)
     title = json.dumps(str(job.get("title") or ""), ensure_ascii=False)
+    salary = json.dumps(str(job.get("salary") or ""), ensure_ascii=False)
+    city = json.dumps(str(job.get("city") or ""), ensure_ascii=False)
+    raw_title = str(job.get("title") or "")
+    raw_salary = str(job.get("salary") or "")
+    base_title = raw_title.replace(raw_salary, "").strip() if raw_salary and raw_salary in raw_title else raw_title
+    base_title_json = json.dumps(base_title, ensure_ascii=False)
     result = _parse_js_result(evaluate(target_id, f"""
     (() => {{
         const normalize = (value) => String(value || '').replace(/\\s+/g, '').toLowerCase();
         const expectedId = normalize({job_id});
         const expectedCompany = normalize({company});
         const expectedTitle = normalize({title});
+        const expectedBaseTitle = normalize({base_title_json});
+        const expectedSalary = normalize({salary});
+        const expectedCity = normalize({city});
         const activeRoots = Array.from(new Set([
             document.querySelector('.chat-conversation'),
             document.querySelector('.friend-content.selected')
@@ -413,12 +493,35 @@ def _chat_target_matches_job(target_id: str, job: dict) -> bool:
             activeRoots.map((element) => element.innerText || element.textContent || '').join(' ')
         );
         const activeHtml = activeRoots.map((element) => element.outerHTML || '').join(' ');
+        const positionEl = document.querySelector('.position-name');
+        const positionScope = positionEl ? (positionEl.parentElement || positionEl) : null;
+        const positionText = normalize(
+            positionScope ? (positionScope.innerText || positionScope.textContent || '') : ''
+        );
         const idMatch = !!expectedId && (
             location.href.includes(expectedId) ||
             activeHtml.includes(expectedId)
         );
-        const identityMatch = !!expectedCompany && activeText.includes(expectedCompany) &&
-            (!expectedTitle || activeText.includes(expectedTitle));
+        // 猎头职位页面显示的是猎头公司名而非委托方公司名，因此允许用
+        // 职位名 + 薪资 + 城市作为身份特征，避免误发到其它会话。
+        const titleMatch = !!expectedTitle && (
+            activeText.includes(expectedTitle) || positionText.includes(expectedTitle)
+        );
+        const baseTitleMatch = !!expectedBaseTitle && (
+            activeText.includes(expectedBaseTitle) || positionText.includes(expectedBaseTitle)
+        );
+        const companyMatch = !!expectedCompany && (
+            activeText.includes(expectedCompany) || positionText.includes(expectedCompany)
+        );
+        const salaryMatch = !!expectedSalary && (
+            activeText.includes(expectedSalary) || positionText.includes(expectedSalary)
+        );
+        const cityMatch = !!expectedCity && (
+            activeText.includes(expectedCity) || positionText.includes(expectedCity)
+        );
+        const identityMatch = (titleMatch || baseTitleMatch) && (
+            companyMatch || (salaryMatch && cityMatch)
+        );
         return JSON.stringify({{success: true, matches: idMatch || identityMatch}});
     }})()
     """))
@@ -436,6 +539,9 @@ def _wait_for_chat_page(
         if _sleep_or_stop(0.5, stop_event):
             close_tab(target_id)
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
+        switched = _confirm_contacted_switch(target_id)
+        if switched.get("success"):
+            time.sleep(1.5)
         url_now = evaluate(target_id, "location.pathname")
         if url_now and "/web/geek/chat" in url_now:
             if job is None or _chat_target_matches_job(target_id, job):
@@ -1165,9 +1271,30 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     send_report["quota_deferred_count"] = max(len(jobs) - len(jobs_to_send), 0)
     if send_report["quota_deferred_count"]:
         send_report["stop_reason"] = "daily_limit"
+
+    # Liepin 独立每日额度（用户要求 50/天，与 BOSS 的 daily_limit 分开计数）
+    liepin_daily_limit = int(throttle_config.get("liepin_daily_limit", 50) or 50)
+    liepin_today_sent = db.execute(
+        """
+        SELECT COUNT(*) as cnt FROM history h
+        JOIN jobs j ON j.id = h.job_id
+        WHERE h.action='sent' AND date(h.created_at)=date('now')
+          AND COALESCE(j.source_platform, 'boss') = 'liepin'
+        """
+    ).fetchone()
+    liepin_already = int(liepin_today_sent["cnt"] if liepin_today_sent else 0)
+    send_report["liepin_daily_limit"] = liepin_daily_limit
+    send_report["liepin_already_sent"] = liepin_already
+
+    def _platform_send_once(job: dict, greeting: str) -> tuple[dict, str | None]:
+        if str(job.get("source_platform") or "boss") == "liepin":
+            return send_liepin_greeting_once(job, greeting, throttle_config)
+        return _send_greeting_once(job, greeting, throttle_config)
+
     throttle = RequestThrottle(delay_min=interval_min, delay_max=interval_max)
     backoff = ProgressiveBackoff()
     sent_count = 0
+    liepin_sent_run = 0
     workbench_log = config.get("_workbench_log")
 
     console.print(f"[bold]准备发送 {len(jobs_to_send)} 条招呼语[/bold] (今日已发 {already_sent}/{daily_limit})")
@@ -1230,13 +1357,24 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     progress.update(task, advance=1)
                     continue
 
+                # 猎聘独立每日额度：超出部分保留为待发送，明日再投
+                if str(job.get("source_platform") or "boss") == "liepin" and (liepin_already + liepin_sent_run) >= liepin_daily_limit:
+                    console.print(f"[yellow]    ! 猎聘今日已达发送上限 ({liepin_daily_limit})，岗位保留为待发送[/yellow]")
+                    if "liepin_quota_deferred_count" not in send_report:
+                        send_report["liepin_quota_deferred_count"] = 0
+                    send_report["liepin_quota_deferred_count"] += 1
+                    if not send_report.get("stop_reason"):
+                        send_report["stop_reason"] = "liepin_daily_limit"
+                    progress.update(task, advance=1)
+                    continue
+
                 if callable(workbench_log):
                     workbench_log(
                         f"招呼语进度 {index + 1}/{len(jobs_to_send)}\n正在发送：{current_job}\n{next_label}"
                     )
                 progress.update(task, description=f"发送: {job['company'][:10]} - {job['title'][:15]}")
 
-                result_data, failed_target_id = _send_greeting_once(job, greeting, throttle_config)
+                result_data, failed_target_id = _platform_send_once(job, greeting)
                 if result_data.get("error") == "outside_window":
                     if failed_target_id:
                         close_tab(failed_target_id)
@@ -1248,7 +1386,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 if result_data.get("error") == "no_chat_input" and failed_target_id:
                     console.print("[yellow]    ! 未进入具体聊天会话，重新打开岗位页再试一次[/yellow]")
                     close_tab(failed_target_id)
-                    result_data, failed_target_id = _send_greeting_once(job, greeting, throttle_config)
+                    result_data, failed_target_id = _platform_send_once(job, greeting)
                     if result_data.get("error") == "outside_window":
                         if failed_target_id:
                             close_tab(failed_target_id)
@@ -1272,6 +1410,8 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     update_job_last_error(db, job["id"], "")
                     add_history(db, job["id"], "sent", greeting[:50])
                     sent_count += 1
+                    if str(job.get("source_platform") or "boss") == "liepin":
+                        liepin_sent_run += 1
                     send_report["sent_count"] = sent_count
                     backoff.record_success()
                 else:

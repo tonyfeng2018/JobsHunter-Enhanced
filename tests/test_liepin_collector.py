@@ -1,6 +1,7 @@
 import json
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from bosshunter.collection.base import CollectorHooks
 from bosshunter.collection.models import PlatformCollectionRequest
@@ -156,6 +157,28 @@ class LiepinCollectorTests(TestCase):
         )
         self.assertEqual(result.status, "blocked")
         self.assertEqual(result.reason_code, "rate_limit")
+
+    def test_sms_verification_wall_stops_platform_instead_of_skipping_keywords(self):
+        browser = LiepinBrowser(
+            new_tab=lambda url, **_kwargs: url,
+            close_tab=lambda _target: True,
+            evaluate=lambda _target, _script: json.dumps({"status": "verification", "jobs": []}),
+            scroll=lambda *_args, **_kwargs: True,
+            wait_for_load=lambda *_args, **_kwargs: True,
+        )
+        hooks = CollectorHooks(
+            stop_event=None,
+            on_list_candidate=lambda _candidate: True,
+            on_candidate=lambda _candidate: True,
+            on_parse_failed=lambda _reason: None,
+            on_event=lambda **_kwargs: None,
+        )
+        result = LiepinCollector(browser=browser).collect(
+            PlatformCollectionRequest("liepin", ["AI"], ["上海"], {"上海": "020"}, max_pages=1),
+            hooks,
+        )
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.reason_code, "verification_required")
 
     def test_collection_waits_for_spa_list_render(self):
         evaluations = 0
@@ -318,6 +341,72 @@ class LiepinCollectorTests(TestCase):
         self.assertEqual(result.reason_code, "search_exhausted")
         self.assertEqual(len(collected), 1)
         self.assertEqual(list_calls["n"], 2)
+
+    def test_list_not_ready_midway_must_continue_to_next_keyword(self):
+        """某个关键词翻到结果尾（列表不再就绪）时，必须继续跑下一个关键词，
+        而不是中断整个平台——否则岗位池会只剩第一个词的结果。"""
+        ready_pages = {"运营": 2, "AI": 1}
+        urls = {}
+
+        def new_tab(url, **_kwargs):
+            target = f"tab-{len(urls)}"
+            urls[target] = url
+            return target
+
+        def navigate(target, url):
+            urls[target] = url
+            return True
+
+        def evaluate(target, script):
+            url = urls[target]
+            if "job-detail-job-info" in script:
+                query = parse_qs(urlparse(url).query)
+                keyword = (query.get("key") or [""])[0]
+                page = int((query.get("curPage") or ["0"])[0]) + 1
+                if page > ready_pages[keyword]:
+                    return json.dumps({"status": "waiting", "jobs": []})
+                return json.dumps({"status": "ready", "jobs": [{
+                    "source_job_id": f"{keyword}-{page}",
+                    "salary": "20-30K",
+                    "title": f"{keyword}岗位{page}",
+                    "company": "示例公司",
+                    "city": "上海",
+                    "url": f"https://www.liepin.com/job/{keyword}{page}.shtml",
+                }]})
+            return json.dumps({"status": "login_required"})
+
+        browser = LiepinBrowser(
+            new_tab=new_tab,
+            close_tab=lambda _target: True,
+            evaluate=evaluate,
+            scroll=lambda *_args, **_kwargs: True,
+            wait_for_load=lambda *_args, **_kwargs: True,
+            navigate_action=navigate,
+        )
+        collected = []
+        phases = []
+        hooks = CollectorHooks(
+            stop_event=None,
+            on_list_candidate=lambda _candidate: True,
+            on_candidate=lambda candidate: collected.append(candidate.source_keyword) or True,
+            on_parse_failed=lambda _reason: None,
+            on_event=lambda **kwargs: phases.append(kwargs.get("phase")),
+        )
+        result = LiepinCollector(
+            browser=browser,
+            sleep=lambda _s: None,
+            uniform=lambda _low, _high: 0.0,
+            detail_delay_range=(0.0, 0.0),
+            page_delay_range=(0.0, 0.0),
+        ).collect(
+            PlatformCollectionRequest("liepin", ["运营", "AI"], ["上海"], {"上海": "020"}, max_pages=6),
+            hooks,
+        )
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(sorted(set(collected)), ["AI", "运营"])
+        self.assertEqual(len(collected), 3)
+        self.assertEqual(phases.count("keyword_exhausted"), 2)
 
     def test_login_required_detail_keeps_list_info(self):
         list_payload = json.dumps({"status": "ready", "jobs": [{
@@ -887,6 +976,32 @@ class LiepinResumeCheckpointTests(TestCase):
         )
         self.assertEqual(collector._resume_ttl_hours(), 24)
 
+    def test_configurable_pacing_ranges_and_keyword_rest(self):
+        config = {"collection": {
+            "liepin_detail_delay_min_seconds": 45,
+            "liepin_detail_delay_max_seconds": 75,
+            "liepin_page_delay_min_seconds": 60,
+            "liepin_page_delay_max_seconds": 90,
+            "liepin_keyword_delay_min_seconds": 120,
+            "liepin_keyword_delay_max_seconds": 240,
+        }}
+        waits = []
+        browser = self._browser_with_pages({1: [], 2: []})
+        collector = LiepinCollector(
+            browser=browser, config=config, safety_conn=None,
+            sleep=waits.append, uniform=lambda low, high: high,
+        )
+        with patch("bosshunter.collection.platforms.liepin.SendWindowChecker.is_active", return_value=True), \
+                patch("bosshunter.collection.platforms.liepin.should_take_day_off", return_value=False):
+            result = collector.collect(
+                PlatformCollectionRequest("liepin", ["AI", "研究"], ["上海"], {"上海": "020"}, max_pages=1),
+                self._hooks(),
+            )
+        self.assertEqual(result.status, "completed")
+        self.assertIn(240.0, waits)
+        self.assertEqual(collector.detail_delay_range, (45.0, 75.0))
+        self.assertEqual(collector.page_delay_range, (60.0, 90.0))
+
     def test_no_safety_conn_skips_resume_logic(self):
         jobs = [{"source_job_id": "j", "title": "AI", "company": "c", "city": "上海",
                  "url": "https://www.liepin.com/job/1001.shtml"}]
@@ -915,3 +1030,71 @@ class LiepinResumeCheckpointTests(TestCase):
         get_progress.assert_not_called()
         upsert.assert_not_called()
         mark.assert_not_called()
+
+    def test_keyword_budget_breaks_rotation_and_next_turn_skips_done_keyword(self):
+        calls = []
+
+        def new_tab(url, **_kwargs):
+            calls.append(url)
+            return "tab-1"
+
+        def evaluate(_target, script):
+            if "job-detail-job-info" in script:
+                index = len(calls)
+                return json.dumps({"status": "ready", "jobs": [{
+                    "source_job_id": f"rot-{index}",
+                    "title": "运营岗位",
+                    "company": "示例公司",
+                    "city": "上海",
+                    "url": f"https://www.liepin.com/job/rot{index}.shtml",
+                }]})
+            return json.dumps({"status": "login_required"})
+
+        browser = LiepinBrowser(
+            new_tab=new_tab, close_tab=lambda _t: True, evaluate=evaluate,
+            scroll=lambda *_a, **_kw: True, wait_for_load=lambda *_a, **_kw: True,
+        )
+        collector = LiepinCollector(
+            browser=browser, safety_conn=object(),
+            sleep=lambda _s: None, uniform=lambda _a, _b: 0.0,
+        )
+        request = PlatformCollectionRequest(
+            "liepin", ["AI", "运营"], ["上海"], {"上海": "020"},
+            max_pages=1, max_keywords_per_turn=1,
+        )
+        with (
+            patch("bosshunter.collection.platforms.liepin.SendWindowChecker.is_active", return_value=True),
+            patch("bosshunter.collection.platforms.liepin.should_take_day_off", return_value=False),
+            patch("bosshunter.collection.platforms.liepin.prune_collected_combos"),
+            patch("bosshunter.collection.platforms.liepin.prune_page_progress"),
+            patch("bosshunter.collection.platforms.liepin.get_collected_combos", return_value=set()),
+            patch("bosshunter.collection.platforms.liepin.get_page_progress", return_value=0),
+            patch("bosshunter.collection.platforms.liepin.upsert_page_progress"),
+            patch("bosshunter.collection.platforms.liepin.mark_combo_collected"),
+            patch("bosshunter.collection.platforms.liepin.delete_page_progress"),
+        ):
+            result = collector.collect(request, self._hooks())
+
+        # 预算 1：只采第一个关键词就中断，交给别的平台。
+        self.assertEqual(result.status, "rotation_break")
+        self.assertEqual(len(calls), 1)
+
+        calls.clear()
+        with (
+            patch("bosshunter.collection.platforms.liepin.SendWindowChecker.is_active", return_value=True),
+            patch("bosshunter.collection.platforms.liepin.should_take_day_off", return_value=False),
+            patch("bosshunter.collection.platforms.liepin.prune_collected_combos"),
+            patch("bosshunter.collection.platforms.liepin.prune_page_progress"),
+            patch("bosshunter.collection.platforms.liepin.get_collected_combos", return_value={("上海", "AI")}),
+            patch("bosshunter.collection.platforms.liepin.get_page_progress", return_value=0),
+            patch("bosshunter.collection.platforms.liepin.upsert_page_progress"),
+            patch("bosshunter.collection.platforms.liepin.mark_combo_collected"),
+            patch("bosshunter.collection.platforms.liepin.delete_page_progress"),
+        ):
+            result = collector.collect(request, self._hooks())
+
+        # 第二轮跳过已完成的 AI，只采运营并正常结束。
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("%E8%BF%90%E8%90%A5", calls[0])
+
